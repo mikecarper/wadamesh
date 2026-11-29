@@ -13481,6 +13481,45 @@ static void wordBoxHide() {
   if (s_wordbox) { if (lv_obj_is_valid(s_wordbox)) lv_obj_del(s_wordbox); s_wordbox = nullptr; }
   s_wordbox_ta = nullptr;
 }
+// The strip lives on lv_layer_top at a fixed place, worked out from the field
+// when it was shown. Puts it just above the field again; clear of the
+// on-screen keyboard. Remembers where the field was, for wordBoxTick().
+static lv_area_t s_wordbox_at = {0, 0, 0, 0};
+static void wordBoxPlace(lv_obj_t* ta) {
+  if (!s_wordbox || !ta) return;
+  lv_area_t a;
+  lv_obj_get_coords(ta, &a);
+  s_wordbox_at = a;
+  const lv_coord_t bh = lv_obj_get_height(s_wordbox);
+  const lv_coord_t bw = lv_obj_get_width(s_wordbox);
+  lv_coord_t by = a.y1 - bh - 2;
+  if (g_lv.keyboard && !lv_obj_has_flag(g_lv.keyboard, LV_OBJ_FLAG_HIDDEN)) {
+    lv_coord_t limit = lv_disp_get_ver_res(nullptr) - chatKbH() - 2;
+    if (s_kb_panel) limit -= s_comp_h;
+    if (by + bh > limit) by = limit - bh;
+  }
+  if (by < STATUSBAR_H + 2) by = STATUSBAR_H + 2;
+  const lv_coord_t sw = lv_disp_get_hor_res(nullptr);
+  lv_coord_t bx = a.x1;
+  if (bx + bw > sw) bx = sw - bw;
+  if (bx < 0) bx = 0;
+  lv_obj_set_pos(s_wordbox, bx, by);
+}
+// From UITask::loop. The strip was only taken down by the paths that knew about
+// it (a keystroke, Enter, Send, Back), so anything else that changed the field
+// under it left it floating over the chat: the field emptied, hidden, deleted,
+// or moved (the chat laid out again, a reply bar closing, the screen changing).
+// Seen on the T-Deck and the ThinkNode M9.
+static void wordBoxTick() {
+  if (!s_wordbox) return;
+  lv_obj_t* ta = s_wordbox_ta;
+  if (!ta || !lv_obj_is_valid(ta) || !lv_obj_is_valid(s_wordbox)) { wordBoxHide(); return; }
+  const char* t = lv_textarea_get_text(ta);
+  if (!t || !*t || !lv_obj_is_visible(ta)) { wordBoxHide(); return; }
+  lv_area_t a;
+  lv_obj_get_coords(ta, &a);
+  if (a.x1 != s_wordbox_at.x1 || a.y1 != s_wordbox_at.y1 || a.x2 != s_wordbox_at.x2) wordBoxPlace(ta);
+}
 static bool wordSpaceComplete(lv_obj_t* ta);
 // Puts `out` in the composer with the caret at byte `caret_byte` (and in the
 // on-screen keyboard's mirror of it). Fires VALUE_CHANGED.
@@ -13671,18 +13710,7 @@ static bool wordBoxMaybeShow(lv_obj_t* ta) {
     lv_obj_center(l);
   }
   // Just above the field, lined up with it; clear of the on-screen keyboard.
-  lv_coord_t by = a.y1 - bh - 2;
-  if (g_lv.keyboard && !lv_obj_has_flag(g_lv.keyboard, LV_OBJ_FLAG_HIDDEN)) {
-    lv_coord_t limit = lv_disp_get_ver_res(nullptr) - chatKbH() - 2;
-    if (s_kb_panel) limit -= s_comp_h;
-    if (by + bh > limit) by = limit - bh;
-  }
-  if (by < STATUSBAR_H + 2) by = STATUSBAR_H + 2;
-  const lv_coord_t sw = lv_disp_get_hor_res(nullptr);
-  lv_coord_t bx = a.x1;
-  if (bx + bw > sw) bx = sw - bw;
-  if (bx < 0) bx = 0;
-  lv_obj_set_pos(s_wordbox, bx, by);
+  wordBoxPlace(ta);
   lv_obj_move_foreground(s_wordbox);
   return true;
 }
@@ -13709,6 +13737,7 @@ static bool predictSpaceOn() { wordsDict(); return s_words_space; }
 static bool predictOn() { wordsDict(); return s_words_on; }
 #else
 static void wordBoxHide() {}
+static void wordBoxTick() {}
 static bool wordBoxMaybeShow(lv_obj_t*) { return false; }
 static bool wordSpaceComplete(lv_obj_t*) { return false; }
 static void predictLearn(const char*) {}
@@ -98308,6 +98337,7 @@ void UITask::loop() {
     voxRsModelTick(millis());   // the AI voice restorer's model, fetched over Wi-Fi when it isn't here
 #endif
     voxThumbTick();         // photo bubbles' thumbnails, decoded one at a time in the background
+    wordBoxTick();          // predictive text's strip: follows its field, gone when the field is
 #if CAP_LINK_IMAGES
     linkImgTick();          // pictures linked in messages: one download at a time
 #endif
