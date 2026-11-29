@@ -183,6 +183,11 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I src \
               -o /tmp/test_message_edit test/test_message_edit.cpp
           /tmp/test_message_edit
+      - name: Alert words (MeshCore Open TAK's matching rules, the saved lists)
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I src \
+              -o /tmp/test_alert_words test/test_alert_words.cpp
+          /tmp/test_alert_words
       - name: Watch a node (went quiet / back on the air, the saved list)
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I src \

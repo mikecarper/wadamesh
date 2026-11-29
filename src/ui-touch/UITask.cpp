@@ -14103,6 +14103,266 @@ static void threadSheetDeleteDmCb(lv_event_t* e) {
   if (lv_event_get_code(e) == LV_EVENT_CLICKED) threadSheetDeleteDmDo();
 }
 
+// ---- Alert words (AlertWords.h, as MeshCore Open TAK's) ----------------------
+// Words or phrases that make a channel message count like an @mention: the blue
+// @ on its chat, the mention sound, the glance and the Mentions list. A global
+// list for every channel, and each channel's own (a channel can leave the global
+// list out). Kept on this standalone only; nothing goes over the air.
+//
+// Saved as the fork's own NVS blobs (never in the upstream-owned schema): "alwg"
+// = [1][flags: bit0 no notify][channels with a blob][global list], and one
+// "alw<hash of name>" per channel = [1][flags: bit0 no global][name\0][list].
+// A PSRAM cache keeps them (24 channels, about 8.6 KB at most): a message is
+// matched against memory, never NVS.
+#include "AlertWords.h"   // host-tested: test/test_alert_words.cpp
+namespace {
+constexpr int kAlwChans = 24;
+constexpr size_t kAlwChanList = (size_t)alertwords::kMaxChannel * (alertwords::kMaxLen + 1) + 1;
+struct AlwChan {
+  bool used;
+  uint32_t hash;
+  uint8_t flags;   // bit0: leave the global list out
+  char name[UITask::MAX_THREAD_NAME + 1];
+  char list[kAlwChanList];
+};
+}  // namespace
+static auto& s_alw = psramStatic<AlwChan[kAlwChans]>();   // PSRAM: not internal RAM
+static auto& s_alw_global = psramStatic<char[alertwords::kListCap]>();
+static uint8_t s_alw_gflags = 0;   // bit0: no notification for an alert word in a muted-for-chatter channel
+static uint8_t s_alw_nblobs = 0;   // channels with a blob: 0 and no global words skips all matching
+static bool s_alw_loaded = false;
+static int s_alw_next = 0;         // the cache slot a new channel takes when it's full
+static constexpr const char* kAlwGlobalKey = "alwg";
+
+static uint32_t alwHash(const char* s) {
+  uint32_t h = 2166136261u;
+  for (; s && *s; ++s) h = (h ^ (uint8_t)*s) * 16777619u;
+  return h;
+}
+static void alwKey(const char* name, char out[16]) { snprintf(out, 16, "alw%08lx", (unsigned long)alwHash(name)); }
+
+static void alwLoad() {
+  if (s_alw_loaded) return;
+  s_alw_loaded = true;
+  uint8_t b[3 + alertwords::kListCap];
+  const size_t n = touchPrefsGetBlob(kAlwGlobalKey, b, sizeof b - 1);
+  if (n >= 3 && b[0] == 1) {
+    s_alw_gflags = b[1];
+    s_alw_nblobs = b[2];
+    const size_t l = n - 3 < alertwords::kListCap - 1 ? n - 3 : alertwords::kListCap - 1;
+    memcpy(s_alw_global, b + 3, l);
+    s_alw_global[l] = '\0';
+  }
+}
+static void alwSaveGlobal() {
+  uint8_t b[3 + alertwords::kListCap];
+  const size_t l = strlen(s_alw_global);
+  b[0] = 1;
+  b[1] = s_alw_gflags;
+  b[2] = s_alw_nblobs;
+  memcpy(b + 3, s_alw_global, l);
+  if (!l && !s_alw_gflags && !s_alw_nblobs) touchPrefsSetBlob(kAlwGlobalKey, nullptr, 0);
+  else touchPrefsSetBlob(kAlwGlobalKey, b, 3 + l);
+}
+// [name]'s entry, read from NVS the first time (no blob: empty, global on).
+static AlwChan* alwChannel(const char* name) {
+  if (!name || !name[0]) return nullptr;
+  alwLoad();
+  const uint32_t h = alwHash(name);
+  for (AlwChan& c : s_alw)
+    if (c.used && c.hash == h && !strncmp(c.name, name, UITask::MAX_THREAD_NAME)) return &c;
+  AlwChan* c = nullptr;
+  for (AlwChan& e : s_alw) if (!e.used) { c = &e; break; }
+  if (!c) { c = &s_alw[s_alw_next]; s_alw_next = (s_alw_next + 1) % kAlwChans; }
+  memset(c, 0, sizeof *c);
+  c->used = true;
+  c->hash = h;
+  snprintf(c->name, sizeof c->name, "%s", name);
+  if (s_alw_nblobs) {
+    char key[16];
+    alwKey(name, key);
+    uint8_t b[2 + UITask::MAX_THREAD_NAME + 1 + kAlwChanList];
+    const size_t n = touchPrefsGetBlob(key, b, sizeof b - 1);
+    if (n >= 3 && b[0] == 1) {
+      b[n] = 0;
+      const char* nm = (const char*)b + 2;
+      const size_t nl = strnlen(nm, n - 2);
+      if (!strncmp(nm, name, UITask::MAX_THREAD_NAME) && 2 + nl + 1 <= n) {
+        c->flags = b[1];
+        snprintf(c->list, sizeof c->list, "%s", nm + nl + 1);
+      }
+    }
+  }
+  return c;
+}
+static void alwSaveChannel(AlwChan* c) {
+  if (!c) return;
+  char key[16];
+  alwKey(c->name, key);
+  uint8_t old[4];
+  const bool had = touchPrefsGetBlob(key, old, sizeof old) > 0;
+  const bool keep = c->list[0] || c->flags;
+  if (keep) {
+    uint8_t b[2 + UITask::MAX_THREAD_NAME + 1 + kAlwChanList];
+    const size_t nl = strlen(c->name), ll = strlen(c->list);
+    b[0] = 1;
+    b[1] = c->flags;
+    memcpy(b + 2, c->name, nl + 1);
+    memcpy(b + 2 + nl + 1, c->list, ll);
+    touchPrefsSetBlob(key, b, 2 + nl + 1 + ll);
+  } else if (had) {
+    touchPrefsSetBlob(key, nullptr, 0);
+  }
+  if (keep != had) {
+    if (keep && s_alw_nblobs < 255) ++s_alw_nblobs;
+    if (!keep && s_alw_nblobs) --s_alw_nblobs;
+    alwSaveGlobal();
+  }
+}
+static bool alertWordsNotify() { alwLoad(); return !(s_alw_gflags & 1); }
+
+// The alert word in a channel post (its body: the "Sender: " prefix is not
+// matched), its list spelling to [found]. False: none, or not a channel.
+static bool alertWordIn(bool channel, const char* thread, const char* text, char* found = nullptr,
+                        size_t found_cap = 0) {
+  if (!channel || !text || !*text) return false;
+  alwLoad();
+  if (!s_alw_global[0] && !s_alw_nblobs) return false;   // nothing set anywhere: no work
+  char who[UITask::MAX_SENDER_NAME + 8];
+  const char* body = ChannelSenderSplit::split(text, who, sizeof who);
+  const AlwChan* c = alwChannel(thread);
+  const char* own = c ? c->list : nullptr;
+  const char* global = c && (c->flags & 1) ? nullptr : s_alw_global;
+  return alertwords::match(body, own, global, found, found_cap);
+}
+// For a post already split from its sender (the chat's bubbles).
+static bool alertWordInBody(bool channel, const char* thread, const char* body) {
+  if (!channel || !body || !*body) return false;
+  alwLoad();
+  if (!s_alw_global[0] && !s_alw_nblobs) return false;
+  const AlwChan* c = alwChannel(thread);
+  return alertwords::match(body, c ? c->list : nullptr, c && (c->flags & 1) ? nullptr : s_alw_global);
+}
+
+// ---- The alert words list: an action list (the channel's, or the global one) ---
+static void fmTextPrompt(const char* title, const char* initial, void (*cb)(const char*), uint32_t max_len);
+static void setActionValue(lv_obj_t* row, const char* value);   // a settings row's value (defined with the settings rows)
+static char s_alw_target[UITask::MAX_THREAD_NAME + 1] = "";   // "" = the global list
+static char s_alw_lbl[alertwords::kMaxGlobal][alertwords::kMaxLen + 1];
+static char s_alw_title[UITask::MAX_THREAD_NAME + 24];
+static char s_alw_toggle_lbl[64];
+static int  s_alw_pending = -1;   // the word a tap asked to remove
+static lv_obj_t* s_alw_settings_row = nullptr;   // Settings' "Alert words" row, for its count
+static void alertWordsOpen(const char* channel);
+static char* alwTargetList(int* max) {
+  if (!s_alw_target[0]) { if (max) *max = alertwords::kMaxGlobal; alwLoad(); return s_alw_global; }
+  AlwChan* c = alwChannel(s_alw_target);
+  if (max) *max = alertwords::kMaxChannel;
+  return c ? c->list : nullptr;
+}
+static void alwSaveTarget() {
+  if (s_alw_target[0]) alwSaveChannel(alwChannel(s_alw_target));
+  else alwSaveGlobal();
+  if (s_alw_settings_row && !s_alw_target[0]) {
+    char v[24];
+    const int n = alertwords::count(s_alw_global);
+    if (n) snprintf(v, sizeof v, "%d", n); else v[0] = '\0';
+    setActionValue(s_alw_settings_row, v);
+  }
+}
+static void alwReopen() { alertWordsOpen(s_alw_target[0] ? s_alw_target : nullptr); }
+static void alwAddDeliver(const char* word) {
+  int max = 0;
+  char* list = alwTargetList(&max);
+  if (!list) return;
+  char w[alertwords::kMaxLen + 1];
+  if (!alertwords::normalize(word, w, sizeof w)) { alwReopen(); return; }
+  const size_t cap = s_alw_target[0] ? kAlwChanList : alertwords::kListCap;
+  if (alertwords::find(list, w) >= 0) {
+    if (g_lv.task) g_lv.task->showAlert(TR("Already an alert word"), 1400);
+  } else if (!alertwords::add(list, cap, w, max)) {
+    char m[48];
+    snprintf(m, sizeof m, TR("Alert words full (max %d)"), max);
+    if (g_lv.task) g_lv.task->showAlert(m, 1600);
+  } else {
+    alwSaveTarget();
+  }
+  alwReopen();
+}
+static void alwRemoveConfirmed() {
+  char* list = alwTargetList(nullptr);
+  char w[alertwords::kMaxLen + 1];
+  if (list && s_alw_pending >= 0 && alertwords::wordAt(list, s_alw_pending, w, sizeof w)) {
+    alertwords::remove(list, w);
+    alwSaveTarget();
+  }
+  s_alw_pending = -1;
+  alwReopen();
+}
+static void alwAskRemove(int i) {
+  char* list = alwTargetList(nullptr);
+  char w[alertwords::kMaxLen + 1];
+  if (!list || !alertwords::wordAt(list, i, w, sizeof w)) return;
+  s_alw_pending = i;
+  static char msg[alertwords::kMaxLen + 48];
+  snprintf(msg, sizeof msg, TR("Remove the alert word \"%s\"?"), w);
+  showConfirm(msg, TR("Remove"), alwRemoveConfirmed);
+}
+template <int I> static void alwRemoveAt() { alwAskRemove(I); }
+static void (*const kAlwRemove[alertwords::kMaxGlobal])() = {
+  alwRemoveAt<0>, alwRemoveAt<1>, alwRemoveAt<2>, alwRemoveAt<3>, alwRemoveAt<4>, alwRemoveAt<5>,
+  alwRemoveAt<6>, alwRemoveAt<7>, alwRemoveAt<8>, alwRemoveAt<9>, alwRemoveAt<10>, alwRemoveAt<11>,
+  alwRemoveAt<12>, alwRemoveAt<13>, alwRemoveAt<14>, alwRemoveAt<15>,
+};
+static void alwAddDo() {
+  fmTextPrompt(TR("Alert word or phrase"), "", alwAddDeliver, alertwords::kMaxLen);
+}
+static void alwToggleDo() {
+  if (s_alw_target[0]) {
+    AlwChan* c = alwChannel(s_alw_target);
+    if (c) { c->flags ^= 1; alwSaveChannel(c); }
+  } else {
+    alwLoad();
+    s_alw_gflags ^= 1;
+    alwSaveGlobal();
+  }
+  alwReopen();
+}
+static void alwClearConfirmed() {
+  char* list = alwTargetList(nullptr);
+  if (list) { list[0] = '\0'; alwSaveTarget(); }
+  alwReopen();
+}
+static void alwClearDo() { showConfirm(TR("Remove all of these alert words?"), TR("Clear all"), alwClearConfirmed); }
+// The list for [channel] (its own words), or nullptr for the global one.
+static void alertWordsOpen(const char* channel) {
+  snprintf(s_alw_target, sizeof s_alw_target, "%s", channel ? channel : "");
+  int max = 0;
+  const char* list = alwTargetList(&max);
+  if (!list) return;
+  ActItem items[alertwords::kMaxGlobal + 4];
+  int n = 0;
+  const int words = alertwords::count(list);
+  for (int i = 0; i < words && i < alertwords::kMaxGlobal; ++i) {
+    alertwords::wordAt(list, i, s_alw_lbl[i], sizeof s_alw_lbl[i]);
+    items[n++] = { UI_ICON_BELL, s_alw_lbl[i], kAlwRemove[i], false };
+  }
+  if (words < max) items[n++] = { LV_SYMBOL_PLUS, TR("Add a word or phrase"), alwAddDo, false };
+  if (channel) {
+    const AlwChan* c = alwChannel(channel);
+    snprintf(s_alw_toggle_lbl, sizeof s_alw_toggle_lbl, "%s: %s", TR("My global words too"),
+             c && (c->flags & 1) ? TR("Off") : TR("On"));
+  } else {
+    snprintf(s_alw_toggle_lbl, sizeof s_alw_toggle_lbl, "%s: %s", TR("Sound in muted channels"),
+             (s_alw_gflags & 1) ? TR("Off") : TR("On"));
+  }
+  items[n++] = { channel ? LV_SYMBOL_LIST : LV_SYMBOL_AUDIO, s_alw_toggle_lbl, alwToggleDo, false };
+  if (words) items[n++] = { LV_SYMBOL_TRASH, TR("Clear all"), alwClearDo, true };
+  if (channel) snprintf(s_alw_title, sizeof s_alw_title, "%s: %s", TR("Alert words"), channel);
+  else snprintf(s_alw_title, sizeof s_alw_title, "%s", TR("Alert words in all channels"));
+  openActionList(s_alw_title, items, n);
+}
+
 // Per-channel mute toggles (in the channel action sheet). Mute suppresses the
 // notification SOUND for that channel; the unread badge/divider still work.
 static lv_obj_t* s_chmute_msg_btn = nullptr;
@@ -14378,7 +14638,7 @@ static void openThreadActionSheet(int thread_idx, const char* name, bool is_chan
     snprintf(s_title, sizeof s_title, "%s", nm[0] ? nm : (is_channel ? TR("Channel") : TR("Chat")));
     char emoji[20] = "";
     const bool has_icon = touchPrefsGetChannelEmoji(name ? name : "", emoji, sizeof emoji) && emoji[0];
-    ActItem items[13];
+    ActItem items[14];
     int n = 0;
     items[n++] = { LV_SYMBOL_OK, TR("Mark as read"), threadSheetMarkReadDo, false };
     if (can_dismiss) items[n++] = { LV_SYMBOL_EYE_CLOSE, TR("Dismiss"), threadSheetDismissReplyDo, false };
@@ -14391,6 +14651,10 @@ static void openThreadActionSheet(int thread_idx, const char* name, bool is_chan
       items[n++] = { (mute & TOUCH_CHMUTE_MEN) ? LV_SYMBOL_AUDIO : LV_SYMBOL_MUTE,
                      (mute & TOUCH_CHMUTE_MEN) ? TR("Unmute mentions") : TR("Mute mentions"),
                      []{ channelMuteToggle(TOUCH_CHMUTE_MEN); }, false };
+      items[n++] = { UI_ICON_BELL, TR("Alert words"), []{
+                       char nm[UITask::MAX_THREAD_NAME + 1] = "";
+                       if (channelLongSheetName(nm, sizeof nm)) alertWordsOpen(nm);
+                     }, false };
       items[n++] = { LV_SYMBOL_SHUFFLE, TR("Share secret"), channelLongSheetShareDo, false };
 #if CAP_LUA_AUDIO
       items[n++] = { LV_SYMBOL_AUDIO, TR("Walkie-talkie"), channelLongSheetWalkieDo, false };
@@ -14472,7 +14736,7 @@ static void openThreadActionSheet(int thread_idx, const char* name, bool is_chan
   // bottom row, so the card height is unchanged). DM: mark-read + reset-path
   // + blocked + delete history = 4 (2 rows). Both also carry the chat icon, and a thread
   // waiting on my reply adds Dismiss (#901).
-  const int grid_items = (is_channel ? 8 : (is_room_thread ? 7 : 5)) + (can_dismiss ? 1 : 0);
+  const int grid_items = (is_channel ? 9 : (is_room_thread ? 7 : 5)) + (can_dismiss ? 1 : 0);   // channel: +Alert words
   const int grid_rows  = (grid_items + 1) / 2;          // ceil
   // Exact content height: outer padding + fixed header + grid rows + one
   // full-width danger row. There is no trailing gap after the danger row.
@@ -14574,6 +14838,13 @@ static void openThreadActionSheet(int thread_idx, const char* name, bool is_chan
     s_chmute_msg_btn = mk("", channelMuteMsgCb, 0);
     s_chmute_men_btn = mk("", channelMuteMenCb, 0);
     chmuteRefreshLabels();
+    mk(TR(LV_SYMBOL_BELL     "  Alert words"),    [](lv_event_t* e) {
+      if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+      char nm[UITask::MAX_THREAD_NAME + 1] = "";
+      if (!channelLongSheetName(nm, sizeof nm)) return;
+      closeChannelLongSheet();
+      alertWordsOpen(nm);
+    }, 0);
     mk(TR(LV_SYMBOL_SHUFFLE  "  Share secret"),   channelLongSheetShareCb,   0);
     mk(TR(LV_SYMBOL_CLOSE    "  Blocked users"),  channelLongSheetBlockedCb, 0);
     // Avatar emoji: tap = pick, long-press = back to the generated glyph.
@@ -23999,6 +24270,21 @@ static void buildSoundPage() {
     setSwitchRow(c, "Direct messages", nullptr, touchPrefsGetSoundDirect(), toggleDirectSoundCb);
     setSwitchRow(c, "@ mentions", "A mention has its own sound and switch, so it can get through when messages are quiet.",
                  touchPrefsGetSoundMentions(), toggleMentionSoundCb);
+  }
+  {
+    // Alert words (AlertWords.h): the global list; a channel's own is in its menu.
+    lv_obj_t* c = setCard("Alert words");
+    alwLoad();
+    char v[8] = "";
+    if (const int nw = alertwords::count(s_alw_global)) snprintf(v, sizeof v, "%d", nw);
+    s_alw_settings_row = setActionRow(c, UI_ICON_BELL, "Alert words in all channels", v,
+                                      [](lv_event_t* e) {
+                                        if (lv_event_get_code(e) == LV_EVENT_CLICKED) alertWordsOpen(nullptr);
+                                      });
+    lv_obj_add_event_cb(s_alw_settings_row, [](lv_event_t*) { s_alw_settings_row = nullptr; }, LV_EVENT_DELETE, nullptr);
+    setNote(c, "A channel message with one counts like an @mention: the blue @, the mention sound and the "
+               "Mentions list. Whole words, any capitals; a phrase matches as written. Each channel can add "
+               "its own in its menu.");
   }
 #if CAP_SOUND_FILES
   {
@@ -57133,8 +57419,9 @@ static lv_coord_t chatVirtCreateBubble(LvChatPanel* p, int logical_i, int ring_i
   const bool colorful_names = !s_theme_high_contrast;
   const bool colorful_bubbles = colorful_names && (touchPrefsGetColorfulBubbles() || s_look_rainbow);
 #endif
-  const bool mentions_me = (p->channel_mode || s_chat_virt.thread_is_room) &&
-                           !m.outgoing && textMentionsMe(d.show_text);
+  // An alert word (AlertWords.h) looks like a mention of you.
+  const bool mentions_me = (p->channel_mode || s_chat_virt.thread_is_room) && !m.outgoing &&
+                           (textMentionsMe(d.show_text) || alertWordInBody(p->channel_mode, m.thread, d.show_text));
   lv_color_t bubble_bg = lv_color_hex(m.outgoing ? COLOR_CHAT_SENT_BG : COLOR_CHAT_RECV_BG);
   const char* tint_name = m.outgoing ? the_mesh.getNodePrefs()->node_name : d.show_sender;
   if (colorful_bubbles && tint_name && tint_name[0]) usernameBubbleColors(tint_name, &bubble_bg, nullptr);
@@ -57447,8 +57734,9 @@ static lv_coord_t chatVirtCreateCompactRow(LvChatPanel* p, int logical_i, int ri
 
   ChatBubbleDisplay d{};
   chatParseMessageDisplay(m, p->channel_mode, s_chat_virt.thread_is_room, d);
-  const bool mentions_me = (p->channel_mode || s_chat_virt.thread_is_room) &&
-                           !m.outgoing && textMentionsMe(d.show_text);
+  // An alert word (AlertWords.h) looks like a mention of you.
+  const bool mentions_me = (p->channel_mode || s_chat_virt.thread_is_room) && !m.outgoing &&
+                           (textMentionsMe(d.show_text) || alertWordInBody(p->channel_mode, m.thread, d.show_text));
   char line[640];
 #if defined(HAS_TDECK_PRO)
   const bool epaper_channel = p->channel_mode;
@@ -70824,7 +71112,7 @@ static void openMentionsScreen() {
     UITask::UIMessage m;
     if (!g_lv.task->getMessageByIndex(i, m)) continue;
     if (!m.thread[0] || !m.channel || m.outgoing) continue;
-    if (!textMentionsMe(m.text)) continue;
+    if (!textMentionsMe(m.text) && !alertWordIn(true, m.thread, m.text)) continue;   // alert words too
     found[nf].ts = m.ts; found[nf].idx = i; nf++;
   }
   for (int a = 1; a < nf; a++) {   // insertion sort by ts, newest first
@@ -77179,7 +77467,8 @@ static int hwMentionScan(HwMention* hit, int cap, int& nh) {
     int found = 0;
     for (int k = 0; k < got; ++k) {
       UITask::UIMessage m;
-      if (!g_lv.task->getMessageByIndex(idx[k], m) || m.outgoing || !textMentionsMe(m.text)) continue;
+      if (!g_lv.task->getMessageByIndex(idx[k], m) || m.outgoing ||
+          !(textMentionsMe(m.text) || alertWordIn(m.channel, m.thread, m.text))) continue;
       keep(m.ts, idx[k], t);
       ++found;
     }
@@ -90567,8 +90856,8 @@ int UITask::appendMessage(const char* thread, const char* sender, const char* te
   else _ui_threads[t_idx].last_ts = m.ts;
   enforceHistoryCap(t_idx);   // keep this chat within the per-chat cap (Settings -> Chats)
   if (mark_unread) _ui_threads[t_idx].unread++;
-  if (mark_unread && channel && !outgoing && textMentionsMe(text)) {
-    _ui_threads[t_idx].has_mention = true;   // blue @ on the inbox row
+  if (mark_unread && channel && !outgoing && (textMentionsMe(text) || alertWordIn(true, thread, text))) {
+    _ui_threads[t_idx].has_mention = true;   // blue @ on the inbox row (an alert word counts too)
   }
   ++_msgcount;
   markMsgsDirty();
@@ -96249,7 +96538,9 @@ void UITask::newMsgImpl(uint8_t path_len, const char* from_name, const char* tex
                   NotifyAlert::MEN == TOUCH_SND_MEN && NotifyAlert::MUTE_MSG == TOUCH_CHMUTE_MSG &&
                   NotifyAlert::MUTE_MEN == TOUCH_CHMUTE_MEN, "NotifyAlert.h mirrors the prefs' slots");
     NotifyAlert::In na{};
-    na.is_mention   = channel && text && textMentionsMe(text);
+    // An alert word sounds as a mention unless "Sound in muted channels" is off.
+    na.is_mention   = channel && text &&
+                      (textMentionsMe(text) || (alertWordsNotify() && alertWordIn(true, thread, text)));
     na.is_dm        = (g_last_event == UIEventType::contactMessage);   // private/direct message
     na.cmute        = channel ? touchPrefsGetChannelMute(thread) : 0;
     na.snd_mentions = touchPrefsGetSoundMentions();
@@ -96272,7 +96563,8 @@ void UITask::newMsgImpl(uint8_t path_len, const char* from_name, const char* tex
   // the channel mute bits and Do Not Disturb all apply), but its own switch rather
   // than the Sound master, so a pager can be silent and still buzz in a pocket.
   if (touchPrefsGetVibrate() && !dndActive() && !otp_quiet) {
-    const bool is_mention = channel && text && textMentionsMe(text);
+    const bool is_mention = channel && text &&
+                            (textMentionsMe(text) || (alertWordsNotify() && alertWordIn(true, thread, text)));
     const bool is_dm = (g_last_event == UIEventType::contactMessage);
     const uint8_t cmute = channel ? touchPrefsGetChannelMute(thread) : 0;
     if (is_mention && touchPrefsGetSoundMentions() && !(cmute & TOUCH_CHMUTE_MEN)) vibPlayKind(2);
@@ -96308,7 +96600,8 @@ void UITask::newMsgImpl(uint8_t path_len, const char* from_name, const char* tex
 #if defined(ESP32)
   const uint8_t glance_cmute = channel ? touchPrefsGetChannelMute(thread) : 0;
   const bool glance_muted = channel &&
-      (textMentionsMe(text) ? (glance_cmute & TOUCH_CHMUTE_MEN) != 0
+      ((textMentionsMe(text) || (alertWordsNotify() && alertWordIn(true, thread, text)))
+           ? (glance_cmute & TOUCH_CHMUTE_MEN) != 0
                             : (glance_cmute & TOUCH_CHMUTE_MSG) != 0);
 #else
   const bool glance_muted = false;
