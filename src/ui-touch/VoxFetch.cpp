@@ -447,9 +447,15 @@ uint32_t VoxFetch::transferHeardMs(uint32_t sid) const {
 
 void VoxFetch::onTimeout(Session& s) {
   if (s.st == kRemote) {
-    // Unasked packets stopped arriving: finish it if most of it is here.
+    // Unasked packets stopped arriving: finish it if most of it is here (on a
+    // channel), else the bubble stops saying "Downloading" and offers the rest.
     const int got = s.storage ? s.asm_.received() : 0;
-    if (shouldFinishPassive(got, s.total)) request(s.sid);
+    if (s.channel >= 0 && shouldFinishPassive(got, s.total)) {
+      request(s.sid);
+      return;
+    }
+    s.remote_quiet = true;
+    io_.changed(s.sid);
     return;
   }
   if (s.st != kRequesting && s.st != kReceiving) return;
@@ -681,6 +687,7 @@ void VoxFetch::accept(Session& s, const VoxWire::Packet& p, uint8_t via, const u
 // session's timers going.
 void VoxFetch::afterPacket(Session& s, int index, int left) {
   s.last_touch = io_.nowMs();
+  s.remote_quiet = false;
   if (s.st == kRequesting || s.st == kReceiving) {
     noteGap(s, s.last_touch);
     if (!s.answered && s.asked_ms && index >= 0) {
@@ -711,9 +718,10 @@ void VoxFetch::afterPacket(Session& s, int index, int left) {
     } else {
       arm(s, waitFor(s));
     }
-  } else if (s.st == kRemote && s.channel >= 0) {
+  } else if (s.st == kRemote) {
     // Pushed, or sent for another listener: if it stops short, ask for the
-    // rest. Everyone in range hears the same push stop, so spread out.
+    // rest (on a channel; everyone in range hears the same push stop, so
+    // spread out). Elsewhere (a DM thumbnail) only the bubble changes then.
     const uint32_t air = airMs(s);
     const uint32_t gap = s.relayed ? packetGap(true, 0, air) : zeroHopGap(air);
     arm(s, stallWait(gap) + io_.random32() % 1500);
@@ -811,8 +819,12 @@ const char* VoxFetch::statusText(uint32_t sid, char* buf, size_t cap) const {
   switch (st) {
     case kUnknown:
     case kRemote:
-      // Pushed packets arriving unasked show as a download in progress.
-      if (got > 0) snprintf(buf, cap, "Downloading %d/%d", got, total);
+      // Pushed packets arriving unasked show as a download in progress, until
+      // they stop: then what's here and a tap for the rest, not a count that
+      // never moves (the thumbnail's 2 packets, or a push that stopped short).
+      if (got > 0 && s && s->remote_quiet)
+        snprintf(buf, cap, "%s - %d/%d here, tap for the rest", noun, got, total);
+      else if (got > 0) snprintf(buf, cap, "Downloading %d/%d", got, total);
       else snprintf(buf, cap, "%s", voice ? ready : "Photo - tap to download");
       break;
     case kRequesting:

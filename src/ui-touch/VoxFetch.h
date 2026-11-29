@@ -293,6 +293,9 @@ class VoxFetch {
     bool answered = false;     // a packet came since
     bool busy_logged = false;  // "MediaMesh still busy" logged since the request
     uint32_t heard_ms = 0;     // when any packet of it was last heard, from anyone (copies too)
+    // Unasked packets (a push, a thumbnail, another listener's answer) stopped
+    // coming: the bubble offers the rest instead of a count that never moves.
+    bool remote_quiet = false;
     bool air_busy_at_ask = false;   // its packets were still on the air when the last request went out
     bool probe_on = false;     // probeFirst(): ask for the thumbnail's packets at probe_at
     uint32_t probe_at = 0;

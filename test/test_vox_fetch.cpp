@@ -520,6 +520,27 @@ int main() {
     printf("push with loss: finished with %d extra packets\n", sim.served_packets - pushed);
   }
 
+  // 14b. A push that stops before half the photo is here (only its first
+  //      three packets): "Downloading" while they come, then what's here
+  //      and a tap for the rest. Nothing is asked for by itself.
+  {
+    Sim sim; setup(sim, 2750); sim.channel_hops = 0;
+    VoxFetch f(sim); sim.fetch = &f;
+    f.onEnvelope(envFor(sim), nullptr, "Jade", 2, false);
+    sim.serve({0, 1, 2}, true, sim.now, true);
+    sim.run(3 * (4 * sim.air + 150) - 100);
+    char buf[64];
+    assert(!strncmp(f.statusText(kSid, buf, sizeof buf), "Downloading ", 12));   // still coming
+    sim.run(60000);
+    assert(!strcmp(f.statusText(kSid, buf, sizeof buf), "Photo - 3/18 here, tap for the rest"));
+    assert(sim.raw_requests + sim.dm_requests + sim.channel_requests == 0);
+    // A tap: the rest comes, and the bubble counts again.
+    f.request(kSid);
+    sim.run(120000);
+    assert(gotIt(sim, f));
+    printf("push stopped short: offered the rest, then downloaded on a tap\n");
+  }
+
   // 16. A Super Sharp photo (234 packets) over 7 hops where half the requests
   //     and a fifth of the packets are lost: it keeps asking for the last
   //     few instead of stopping at "Got 233/234".
