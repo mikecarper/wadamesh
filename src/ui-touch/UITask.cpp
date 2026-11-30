@@ -10342,6 +10342,30 @@ static volatile int  s_ota_state   = 0;          // 0 idle, 1 running, 2 success
 static volatile int  s_ota_pct     = 0;          // download/write progress 0..100
 static volatile int  s_ota_target_n = -1;        // beta_N the worker should fetch (latest, or a chosen older one)
 static char          s_ota_msg[200] = {0};       // error detail surfaced to the UI
+static uint32_t      s_ota_started_ms = 0;       // when the install was tapped
+#if WADA_FORK_RELEASES
+static uint8_t forkUpdateStage(uint8_t* attempt);   // fwd (ForkUpdate.inc): what the download waits for
+#endif
+// A firmware download's progress line: the percentage once bytes flow; before
+// that, what it is waiting for and for how long, so a slow connection doesn't
+// look like a hang at 0%. `pending`: the worker hasn't picked the job up yet.
+static void fwDownloadLine(char* b, size_t cap, const char* pct_fmt, int pct, bool pending, uint32_t since_ms) {
+  const unsigned secs = (unsigned)((millis() - since_ms) / 1000);
+  if (pending) { snprintf(b, cap, TR("Starting… %u s"), secs); return; }
+#if WADA_FORK_RELEASES
+  if (pct <= 0) {
+    uint8_t attempt = 0;
+    const uint8_t st = forkUpdateStage(&attempt);
+    if (st == 1) { snprintf(b, cap, TR("Waiting for a photo or voice clip to finish… %u s"), secs); return; }
+    if (st == 2) {
+      if (attempt > 1) snprintf(b, cap, TR("Connecting to GitHub, try %d of 3… %u s"), (int)attempt, secs);
+      else snprintf(b, cap, TR("Connecting to GitHub… %u s"), secs);
+      return;
+    }
+  }
+#endif
+  snprintf(b, cap, pct_fmt, pct);
+}
 static bool          touchHasOtaUpdateSlot();    // fwd: spare-A/B-slot probe, defined further below
 #endif
 
@@ -10553,6 +10577,7 @@ static volatile int  s_sdfw_state    = 0;       // 0 idle, 1 running, 2 ok, 3 er
 static volatile int  s_sdfw_pct      = 0;
 static int           s_sdfw_target_n = -1;
 static char          s_sdfw_msg[64];            // success: saved path / error text
+static uint32_t      s_sdfw_started_ms = 0;
 static lv_obj_t*     s_sdfw_status_lbl = nullptr;
 static lv_timer_t*   s_sdfw_poll_timer = nullptr;
 
@@ -10566,8 +10591,8 @@ static void sdFwPollTimerCb(lv_timer_t* t) {
   (void)t;
   const int st = s_sdfw_state;
   if (st == 1) {
-    char b[48];
-    snprintf(b, sizeof b, TR("Saving to SD… %d%%"), s_sdfw_pct);
+    char b[96];
+    fwDownloadLine(b, sizeof b, TR("Saving to SD… %d%%"), s_sdfw_pct, s_sdfw_request, s_sdfw_started_ms);
     sdFwStatusText(b);
     return;
   }
@@ -10594,6 +10619,13 @@ static void sdFwSaveToSdCb(lv_event_t* e) {
   }
   s_sdfw_msg[0] = 0; s_sdfw_pct = 0;
   s_sdfw_target_n = s_verchk_latest_n;                 // latest of the ACTIVE channel
+  s_sdfw_started_ms = millis();
+  // The worker on most boards is a task that stays up once started, but nothing
+  // here started it: make sure it's there (the Pager posts it from the loop).
+  if (!ensureTileFetchTaskRunning()) {
+    sdFwStatusText(TR("SD download failed: no memory for the download"));
+    return;
+  }
   s_sdfw_state = 1; s_sdfw_request = true;             // hand off to the worker
   sdFwStatusText(TR("Saving to SD… 0%"));
   if (!s_sdfw_poll_timer) s_sdfw_poll_timer = lv_timer_create(sdFwPollTimerCb, 400, nullptr);
@@ -10608,8 +10640,9 @@ static void otaPollTimerCb(lv_timer_t* t) {
   const int st = s_ota_state;
   if (st == 1) {   // still downloading / writing
     if (s_ota_status_lbl) {
-      char b[64];
-      snprintf(b, sizeof b, "Updating %d%%\nDo not power off.", s_ota_pct);
+      char line[96], b[128];
+      fwDownloadLine(line, sizeof line, TR("Updating %d%%"), s_ota_pct, s_ota_request, s_ota_started_ms);
+      snprintf(b, sizeof b, "%s\n%s", line, TR("Do not power off."));
       otaStatusText(b);
     }
     return;
@@ -10650,6 +10683,12 @@ static void otaStartInstall(int target_n) {
   }
   if (target_n < 1) return;        // no valid release to fetch
   if (s_ota_state == 1) return;    // already running
+  // The worker runs the download. Nothing here started it: the version check
+  // did, usually, but make sure it's up (the Pager posts it from the loop).
+  if (!ensureTileFetchTaskRunning()) {
+    if (s_ota_status_lbl) otaStatusText(TR("Update failed: no memory for the download. Restart and try again."));
+    return;
+  }
   // The download runs on its own 16 KB task, and TLS can't use a PSRAM stack, so it
   // needs that much internal RAM in one piece. Bluetooth (NimBLE) holds tens of KB of
   // it: let it go now, on the UI thread, as the radio restarts after the update anyway.
@@ -10658,6 +10697,7 @@ static void otaStartInstall(int target_n) {
   if (g_lv.task && g_lv.task->serialInterface())
     ble_released = static_cast<MultiTransportCompanionInterface*>(g_lv.task->serialInterface())->releaseBleForUpdate();
 #endif
+  s_ota_started_ms = millis();
   s_ota_msg[0] = 0; s_ota_pct = 0; s_ota_target_n = target_n; s_ota_state = 1; s_ota_request = true;   // hand off to the worker
   if (s_ota_btn) { lv_obj_add_state(s_ota_btn, LV_STATE_DISABLED); lv_obj_clear_flag(s_ota_btn, LV_OBJ_FLAG_CLICKABLE); }
   if (s_ota_status_lbl) {

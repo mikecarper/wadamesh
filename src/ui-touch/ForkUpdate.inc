@@ -80,6 +80,19 @@ static void say(Job& j, const char* m) {
   if (j.msg && j.msg_cap) snprintf(j.msg, j.msg_cap, "%s", m);
 }
 
+// What an update or SD download is doing before its first byte, for the
+// progress line: "Updating 0%" alone said nothing for the minutes a slow
+// connection can take, and looked stuck. Only jobs that report progress (pct)
+// set it, so a version check on the side doesn't overwrite it.
+enum Stage : uint8_t { kStageNone, kStageQueued, kStageConnecting, kStageDownloading };
+static volatile uint8_t g_stage = kStageNone;
+static volatile uint8_t g_try = 0;   // connecting: the attempt, 1..3
+static void stage(const Job* j, uint8_t s, uint8_t t = 0) {
+  if (!j || !j->pct) return;
+  g_try = t;
+  g_stage = s;
+}
+
 static void hostOf(const char* url, char* out, size_t cap) {
   const char* a = strstr(url, "://");
   a = a ? a + 3 : url;
@@ -183,6 +196,11 @@ struct Get {
     h = new (std::nothrow) HTTPClient();
     if (!cl || !h) return code = -1;
     cl->setInsecure();   // the image is checked against the release key's signature
+#if !(defined(HAS_TDISPLAY_P4) && !TDP4_C6_HOSTED)
+    // The TLS handshake has its own timeout, 120 s by default: with three tries
+    // and a redirect per file, many minutes at 0% on a bad connection.
+    cl->setHandshakeTimeout(20);   // seconds
+#endif
     h->setReuse(false);
     h->setConnectTimeout(10000);
     h->setTimeout(20000);
@@ -237,9 +255,10 @@ static bool isRedirect(int code) { return code == 301 || code == 302 || code == 
 // open() with two retries of a connection that failed outright (on the P4 the
 // first TLS connection after Wi-Fi comes up often doesn't make it) or that
 // got a 5xx: github.com's release pages take ~10 s and sometimes answer 504.
-static int openRetrying(Get& g, const char* url, char* note, size_t note_cap) {
+static int openRetrying(Get& g, const char* url, char* note, size_t note_cap, const Job* j = nullptr) {
   if (note_cap) note[0] = 0;
   for (int attempt = 0; attempt < 3; attempt++) {
+    stage(j, kStageConnecting, (uint8_t)(attempt + 1));
     const int code = g.open(url);
     if (code > 0 && (code < 500 || attempt == 2)) return g.code;
     if (code <= 0) {
@@ -308,7 +327,7 @@ static bool getFollowing(Job& j, const char* first, Get& g, const char* what) {
   snprintf(url, sizeof url, "%s", first);
   for (int hop = 0; hop < 5; hop++) {
     char note[96];
-    openRetrying(g, url, note, sizeof note);
+    openRetrying(g, url, note, sizeof note, &j);
     if (g.code == 200) return true;
     if (isRedirect(g.code)) {
       if (strlen(g.loc) < 8) break;
@@ -385,6 +404,7 @@ static bool fetchImage(Job& j) {
   assetUrl(url, sizeof url, tag, file);
   Get g;
   if (!getFollowing(j, url, g, "firmware")) return false;
+  stage(&j, kStageDownloading);
   const long len = g.len;
   if (len <= 0) { say(j, "bad length"); return false; }
 
@@ -597,6 +617,7 @@ static bool postBody(Job& j) {
 #endif
 
 static void jobBody(Job& j) {
+  stage(&j, kStageNone);
   if (j.kind == Kind::Latest) j.result = latest();
   else if (j.kind == Kind::Fetch) j.result = fetchToBuf(j) ? 1 : 0;
   else if (j.kind == Kind::Post) j.result = postBody(j) ? 1 : 0;
@@ -659,6 +680,7 @@ static int run(Job& j) {
   // for up to a minute. This used to give up after 5 s, and on a
   // T-Deck showing photos (largest block 15 KB) every update check failed:
   // "out of memory (RAM 31K/15K, need 16K)".
+  stage(&j, kStageQueued);
   for (int i = 0; VoxAudioTask::exists() && i < 600; i++) {
     if (VoxAudioTask::run(workerFn, &j) || VoxAudioTask::runNext(workerFn, &j)) return finish();
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -676,6 +698,11 @@ static int run(Job& j) {
 }  // namespace forkupd_dev
 
 // ---- what the About page's worker calls in this fork ------------------------------
+// The running download's stage (forkupd_dev::Stage) and, while connecting, the try.
+__attribute__((unused)) static uint8_t forkUpdateStage(uint8_t* attempt) {
+  if (attempt) *attempt = forkupd_dev::g_try;
+  return forkupd_dev::g_stage;
+}
 static int forkLatestRelease() {
   // Its failures before the request (no memory for the task) land in the reason too.
   s_verchk_why[0] = 0;
@@ -684,11 +711,13 @@ static int forkLatestRelease() {
 }
 
 static bool forkInstallToSlot(int n, volatile int* pct, char* msg, size_t cap) {
+  forkupd_dev::g_stage = forkupd_dev::kStageNone;
   forkupd_dev::Job j{forkupd_dev::Kind::Slot, n, nullptr, pct, msg, cap, 0, nullptr};
   return forkupd_dev::run(j) == 1;
 }
 
 static bool forkSaveToSd(int n, const char* path, volatile int* pct, char* msg, size_t cap) {
+  forkupd_dev::g_stage = forkupd_dev::kStageNone;
   forkupd_dev::Job j{forkupd_dev::Kind::Sd, n, path, pct, msg, cap, 0, nullptr};
   return forkupd_dev::run(j) == 1;
 }
