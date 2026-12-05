@@ -38,19 +38,18 @@ public:
   // makes the difference explicit, both for the user (diagnostics) and for the
   // cold-boot network sync, which only has a reason to run below HardwareRTC.
   //
-  // Ordered worst-to-best: comparisons like `< ClockSource::HardwareRTC` are
-  // the intended way to ask "is my wall time actually current?".
+  // Seed and Floor order packets while the device is still obtaining wall time.
+  // timeIsCurrent() identifies clocks with a usable time source.
   enum class ClockSource : uint8_t {
     Seed = 0,       // compile-time ESP32 fallback — no idea what time it is
     Floor,          // persisted monotonic floor: safe for replay ordering, stale as wall time
+    MeshSync,       // consensus estimate used by the running system clock
     HardwareRTC,    // battery-backed chip that passed integrity + plausibility checks
-    ExternalSync,   // NTP / GPS / companion / CLI / accepted peer time, this boot
+    ExternalSync,   // NTP / GPS / companion / manual time, this boot
   };
 
 private:
   uint32_t    _floor = 0;
-  uint32_t    _pending_peer_ts = 0;
-  uint32_t    _pending_peer_id = 0;
   volatile uint32_t _step_backs = 0;   // trusted backward corrections this boot
   ClockSource _source = ClockSource::Seed;
   bool        _hw_present = false;
@@ -64,7 +63,6 @@ public:
   // described at pushSystemClock(), and a seed above this value would read as a real time.
   static constexpr uint32_t MIN_VALID_EPOCH            = 1772323200UL;
   static constexpr uint32_t TRUSTED_BACK_CAP           = 10UL * 60UL;
-  static constexpr uint32_t PEER_QUORUM_TOLERANCE_SECS = 900UL;        // two peers must agree this closely
   static constexpr uint32_t LOCAL_RECORD_WINDOW_SECS   = 20UL * 60UL;  // floor save cadence (15 min) + margin
 
   // High-side twin of MIN_VALID_EPOCH: an external RTC chip with corrupted/unset date
@@ -78,7 +76,7 @@ public:
   static constexpr uint32_t MAX_PLAUSIBLE_EPOCH = (BUILD_YEAR + 3u - 1970u) * 31557600u;
 
   uint32_t getCurrentTime() override {
-    uint32_t t = AutoDiscoverRTCClock::getCurrentTime();
+    uint32_t t = _source == ClockSource::MeshSync ? systemSeconds() : AutoDiscoverRTCClock::getCurrentTime();
     if (t > MAX_PLAUSIBLE_EPOCH || t < _floor) {
       // The hardware clock is asserting garbage-future, or reads behind the floor
       // (stopped oscillator, failed I2C read, a write that did not take). The system
@@ -105,6 +103,22 @@ public:
     if (time <= MIN_VALID_EPOCH || time > MAX_PLAUSIBLE_EPOCH) return;  // garbage set — ignore, whatever the source
     AutoDiscoverRTCClock::setCurrentTime(time);
     pushSystemClock(time);
+    updateFloorAfterSet(time);
+    _source = ClockSource::ExternalSync;
+  }
+
+  bool setMeshConsensusTime(uint32_t time) {
+    if (_source == ClockSource::ExternalSync || time <= MIN_VALID_EPOCH || time > MAX_PLAUSIBLE_EPOCH) return false;
+    // Keep mesh estimates in the system clock. The battery-backed chip is only
+    // written by the time sources that can vouch for their own accuracy.
+    pushSystemClock(time);
+    updateFloorAfterSet(time);
+    _source = ClockSource::MeshSync;
+    return true;
+  }
+
+private:
+  void updateFloorAfterSet(uint32_t time) {
     if (_floor > time + TRUSTED_BACK_CAP) {
       _floor = time;
       // The clock ran ahead and has been corrected. The core's own send ratchet would
@@ -122,13 +136,9 @@ public:
     // the floor) read exactly AT the floor, never below it, and kept the stale time
     // after a good Wi-Fi sync.
     else if (time > _floor) _floor = time;
-    // Every caller of this is a real time source (NTP, GPS, companion, CLI,
-    // accepted mesh time) — the boot-time hardware adoption goes through the
-    // board adapter's own software clock instead, precisely so it does not
-    // claim to be an external sync.
-    _source = ClockSource::ExternalSync;
   }
 
+public:
   // The UI reads the ESP32 *system* clock for every displayed time (status bar, chat
   // bubbles, logs — see the note at addMessage()), while protocol timestamps come from
   // this class. On a board with NO RTC chip they are the same clock: AutoDiscoverRTCClock
@@ -168,7 +178,7 @@ public:
     const uint32_t t = getCurrentTime();
     if (t < MIN_VALID_EPOCH || t > MAX_PLAUSIBLE_EPOCH) return;
     pushSystemClock(t);
-    if (_source >= ClockSource::HardwareRTC) return;   // a real sync already landed
+    if (timeIsCurrent()) return;
     // A battery-backed chip is the only thing that can be AHEAD of the floor at
     // boot without a network or a GPS fix, so that is what distinguishes real
     // retention from replaying the persisted high-water mark.
@@ -197,6 +207,7 @@ public:
     switch (_source) {
       case ClockSource::Seed:         return "seed";
       case ClockSource::Floor:        return "floor";
+      case ClockSource::MeshSync:     return "mesh sync";
       case ClockSource::HardwareRTC:  return "hardware RTC";
       case ClockSource::ExternalSync: return "external sync";
     }
@@ -204,7 +215,7 @@ public:
   }
   // "Do I actually know what time it is right now?" — the question the cold-boot
   // network sync and the UI's stale-clock treatment both need answered.
-  bool timeIsCurrent() const { return _source >= ClockSource::HardwareRTC; }
+  bool timeIsCurrent() const { return _source >= ClockSource::MeshSync; }
 
   // Boot-time seed from the persisted floor (only ever raises), and the getter
   // the persister reads back. Benign u32 races: both cores may touch _floor.
@@ -216,45 +227,6 @@ public:
   uint32_t getFloor() const { return _floor; }
   // Count of trusted backward corrections this boot; consumers keep the last value seen.
   uint32_t stepBacks() const { return _step_backs; }
-
-  // Mesh peer time (#835). A node with no clock of its own (no RTC chip, Wi-Fi and GPS
-  // off) otherwise sits on its persisted floor, possibly days stale. Peer time is the
-  // weakest source there is: any node can claim any time, and one repeater with a wrong
-  // clock is a real, recurring sight on the mesh. A wrong forward clock is worse than a
-  // stale one (the floor ratchets and is persisted, so it sticks until real time passes
-  // it), so the rules are strict:
-  //   - only while our own time is not current, and only ever forward;
-  //   - only from peers that carry a verified public key (signed adverts, decrypted DMs).
-  //     Channel posts are refused: their sender is just a name in the text;
-  //   - every step needs two DIFFERENT keys agreeing within PEER_QUORUM_TOLERANCE_SECS,
-  //     so one node cannot move us, repeatedly or in small steps. The lower of the two
-  //     is taken;
-  //   - _source stays Floor: never ExternalSync, never written to the RTC chip, so the
-  //     cold-boot network sync still runs and a real set (NTP, GPS, phone) corrects it
-  //     (a >TRUSTED_BACK_CAP backward set pulls the floor down).
-  // peer_id is a non-zero hash of the peer's public key; 0 means "no verified identity".
-  bool adoptMeshPeerTime(uint32_t peer_ts, uint32_t peer_id) {
-    if (timeIsCurrent() || peer_id == 0) return false;
-    if (peer_ts <= MIN_VALID_EPOCH || peer_ts > MAX_PLAUSIBLE_EPOCH) return false;
-    if (peer_ts <= getCurrentTime()) return false;   // only ever forward
-    if (_pending_peer_id != 0 && peer_id != _pending_peer_id) {
-      const uint32_t diff = (peer_ts >= _pending_peer_ts) ? (peer_ts - _pending_peer_ts)
-                                                          : (_pending_peer_ts - peer_ts);
-      if (diff <= PEER_QUORUM_TOLERANCE_SECS) {
-        const uint32_t t = (peer_ts < _pending_peer_ts) ? peer_ts : _pending_peer_ts;
-        _pending_peer_ts = 0;
-        _pending_peer_id = 0;
-        if (t <= getCurrentTime()) return false;
-        _floor = t;
-        pushSystemClock(t);
-        if (_source < ClockSource::Floor) _source = ClockSource::Floor;
-        return true;
-      }
-    }
-    _pending_peer_ts = peer_ts;   // first witness (or a newer claim): wait for a second key
-    _pending_peer_id = peer_id;
-    return false;
-  }
 
   // Our own records (sent messages in the history store) can carry a later stamp than
   // the persisted floor when power was cut between floor saves. Raise the floor to them,

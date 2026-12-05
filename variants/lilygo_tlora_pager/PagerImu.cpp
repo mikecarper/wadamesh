@@ -6,6 +6,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <SensorBHI260AP.hpp>
+#include <bosch/bhy2.h>
 #include <bosch/bhy2_parse.h>
 
 // The firmware image LilyGoLib loads on this board (Klio: the plain sensor set
@@ -87,6 +88,72 @@ void pagerImuIdleTick() {
   s_bhy.update();
   s_sampling = false;
   s_sample_ms = 0;
+}
+
+uint8_t pagerImuArmBeaconMotion() {
+  if (!imuStart()) return 0;
+  if (s_sampling && !s_bhy.configure(SensorBHI260AP::ACCEL_PASSTHROUGH, 0, 0)) return 0;
+  s_sampling = false;
+  s_sample_ms = 0;
+  s_bhy.update();
+  for (uint8_t sensor : {BHY2_SENSOR_ID_ANY_MOTION_LP_WU, BHY2_SENSOR_ID_SIG_LP_WU, BHY2_SENSOR_ID_SIG}) {
+    if (s_bhy.configure(sensor, 1.0f, 0)) return sensor;
+  }
+  return 0;
+}
+
+namespace {
+int8_t wakeRead(uint8_t reg, uint8_t* data, uint32_t len, void*) {
+  Wire.beginTransmission(PAGER_IMU_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(uint8_t(PAGER_IMU_ADDR), uint8_t(len)) != len) return -1;
+  for (uint32_t i = 0; i < len; ++i) data[i] = Wire.read();
+  return BHY2_OK;
+}
+
+int8_t wakeWrite(uint8_t reg, const uint8_t* data, uint32_t len, void*) {
+  Wire.beginTransmission(PAGER_IMU_ADDR);
+  Wire.write(reg);
+  const size_t written = Wire.write(data, len);
+  return Wire.endTransmission() == 0 && written == len ? BHY2_OK : -1;
+}
+
+bool attachSleepingImu(bhy2_dev& imu) {
+  // Bosch's lower-level init only attaches the bus callbacks. The SensorLib
+  // begin() path resets the hub, which would discard its saved motion event.
+  if (bhy2_init(BHY2_I2C_INTERFACE, wakeRead, wakeWrite,
+                [](uint32_t us, void*) { delayMicroseconds(us); }, 32, nullptr, &imu) != BHY2_OK) return false;
+  uint8_t status = 0;
+  return bhy2_get_boot_status(&status, &imu) == BHY2_OK && (status & BHY2_BST_HOST_INTERFACE_READY);
+}
+}  // namespace
+
+bool pagerImuPollBeaconMotion(uint8_t sensor) {
+  // A sleeping Pager keeps the BHI260AP on its own 1.8 V rail. Read it over
+  // the level-shifted I²C bus, avoiding the unshifted 1.8 V HIRQ GPIO.
+  bhy2_dev imu;
+  uint8_t interrupts = 0;
+  if (!attachSleepingImu(imu)
+      || bhy2_get_regs(BHY2_REG_INT_STATUS, &interrupts, 1, &imu) != BHY2_OK
+      || !(interrupts & BHY2_IST_MASK_FIFO_W)
+      || bhy2_update_virtual_sensor_list(&imu) != BHY2_OK) return false;
+  if (!bhy2_is_sensor_available(sensor, &imu)) return false;
+  bool moved = false;
+  uint8_t fifo[256];
+  const auto detect = [](const bhy2_fifo_parse_data_info*, void* flag) { *static_cast<bool*>(flag) = true; };
+  if (bhy2_register_fifo_parse_callback(sensor, detect, &moved, &imu) != BHY2_OK
+      || bhy2_get_and_process_fifo(fifo, sizeof(fifo), &imu) != BHY2_OK || !moved) return false;
+  // Each motion event powers down its virtual sensor until rearmed.
+  bhy2_set_virt_sensor_cfg(sensor, 1.0f, 0, &imu);
+  return true;
+}
+
+void pagerImuStopBeaconMotion(uint8_t sensor) {
+  if (!Wire.begin(SDA, SCL)) return;
+  Wire.setTimeOut(50);
+  bhy2_dev imu;
+  if (attachSleepingImu(imu)) bhy2_set_virt_sensor_cfg(sensor, 0, 0, &imu);
+  Wire.end();
 }
 
 #endif  // TLORA_PAGER && ESP32

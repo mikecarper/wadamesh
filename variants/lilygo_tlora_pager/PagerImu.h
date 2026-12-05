@@ -16,6 +16,7 @@
 #pragma once
 
 #if defined(TLORA_PAGER) && defined(ESP32)
+#include <stdint.h>
 
 /** Latest acceleration in g. The first call uploads the hub firmware (blocks
  *  for a second or two, once per boot) and starts the accelerometer; later
@@ -29,5 +30,12 @@ void pagerImuIdleTick();
 /** True once the hub firmware upload has been tried this boot, i.e. the next
  *  pagerImuRead() will not block for it. */
 bool pagerImuStarted();
+
+// Arm a one-shot motion sensor before deep sleep. The hub retains the event
+// in its wake FIFO, which the timer wake can read without reloading firmware.
+uint8_t pagerImuArmBeaconMotion();
+// The caller has already opened Wire on the Pager's shared I²C bus.
+bool pagerImuPollBeaconMotion(uint8_t sensor);
+void pagerImuStopBeaconMotion(uint8_t sensor);
 
 #endif

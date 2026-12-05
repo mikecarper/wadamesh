@@ -53,8 +53,10 @@ small card names it, sometimes with a line on what it does or, on a
 control-panel tile, "Hold Enter: settings".
 
 **Power off** (control panel, power button) asks first, with Cancel
-selected, so one stray click never switches the Pager off. Press **BOOT** to
-wake it again.
+selected, so one stray click never switches the Pager off. On battery, hold
+the **power key** to switch it on again; on USB, press **BOOT**.
+**Power off + beacon** keeps the Pager in deep sleep between Find My network
+beacons; press **BOOT** to wake it. Setup is in [FIND_MY.md](FIND_MY.md).
 
 ## Rotary encoder
 

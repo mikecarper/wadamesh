@@ -7,11 +7,11 @@
 // (test/clock_hw_fakes) and settimeofday / gettimeofday are faked, so the test
 // never touches the machine's clock.
 //
-//   c++ -std=c++17 -Wall -Wextra -I src -I test/clock_hw_fakes test/test_clock_floor.cpp \
-//       -o /tmp/test_clock_floor && /tmp/test_clock_floor
+//   c++ -std=c++17 -Wall -Wextra -I src -I test/clock_hw_fakes test/test_clock_floor.cpp -o /tmp/test_clock_floor
 #include <assert.h>
 #include <stdio.h>
 #include <sys/time.h>
+#include "helpers/MeshClockConsensus.h"
 
 static long g_sys = 0;          // the system clock, seconds
 static int g_sys_sets = 0;
@@ -132,64 +132,77 @@ int main() {
   // a poisoned persisted floor is refused
   { Rig r; r.clk.seedFloor(FUTURE_2043); assert(r.clk.getFloor() == 0); }
 
-  // adoptMeshPeerTime (#835): two different verified keys within 15 min for EVERY step,
-  // the lower of the two wins, _source stays Floor, nothing reaches the RTC chip.
+  // Mesh consensus can recover the system clock and protocol floor without writing the chip.
   {
-    Rig r; r.hw().hw = MIN; g_sys = MIN; g_sys_sets = 0;
-    r.clk.seedFloor(NOW);
-    r.clk.seedSystemClock();
-    assert(!r.clk.timeIsCurrent());
-    // One key, even a small step and even repeated, never moves the clock
-    assert(!r.clk.adoptMeshPeerTime(NOW + 300, 0xAAAA0001u));
-    assert(!r.clk.adoptMeshPeerTime(NOW + 600, 0xAAAA0001u));
-    assert(!r.clk.adoptMeshPeerTime(NOW + 900, 0xAAAA0001u));
-    assert(r.clk.getFloor() == NOW);
-    // No verified identity (a channel post) never counts, not even as the second witness
-    assert(!r.clk.adoptMeshPeerTime(NOW + 900, 0));
-    assert(r.clk.getFloor() == NOW);
-    // A second key far from the first is not a quorum; it becomes the new first witness
-    assert(!r.clk.adoptMeshPeerTime(NOW + 172800, 0xBAD0BEEFu));
-    assert(r.clk.getFloor() == NOW);
-    // ...and the old first key agreeing with neither changes nothing
-    assert(!r.clk.adoptMeshPeerTime(NOW + 21600, 0x11111111u));
-    assert(r.clk.getFloor() == NOW);
-    // Two different keys 20 s apart: the lower one is adopted
-    assert(r.clk.adoptMeshPeerTime(NOW + 21620, 0x22222222u));
-    assert(r.clk.getFloor() == NOW + 21600 && g_sys == (long)(NOW + 21600));
-    assert(!r.clk.timeIsCurrent() && r.clk.source() == C::ClockSource::Floor && r.hw().writes == 0);
-    // Only ever forward: two keys agreeing on an earlier time do nothing
-    assert(!r.clk.adoptMeshPeerTime(NOW + 100, 0x33333333u));
-    assert(!r.clk.adoptMeshPeerTime(NOW + 110, 0x44444444u));
-    assert(r.clk.getFloor() == NOW + 21600);
-    // Garbage times are refused before they can even be a witness
-    assert(!r.clk.adoptMeshPeerTime(FUTURE_2043, 0x55555555u));
-    assert(!r.clk.adoptMeshPeerTime(FUTURE_2043, 0x66666666u));
-    assert(r.clk.getFloor() == NOW + 21600);
-    // A real sync later corrects a wrong mesh time (>10 min back pulls the floor down)
-    r.clk.setCurrentTime(NOW + 60);
-    assert(r.clk.getFloor() == NOW + 60 && r.clk.timeIsCurrent());
-    // ...and once the time is current, peers are ignored
-    assert(!r.clk.adoptMeshPeerTime(NOW + 7200, 0x77777777u));
-    assert(!r.clk.adoptMeshPeerTime(NOW + 7210, 0x88888888u));
-    assert(r.clk.getFloor() == NOW + 60);
-  }
-  // Seed-only boot (no persisted floor) follows the same quorum rule
-  {
-    Rig r; r.hw().hw = MIN; g_sys = MIN;
-    r.clk.seedSystemClock();
-    assert(r.clk.source() == C::ClockSource::Seed);
-    assert(!r.clk.adoptMeshPeerTime(NOW, 0x1u));
-    assert(r.clk.adoptMeshPeerTime(NOW + 5, 0x2u));
-    assert(r.clk.getFloor() == NOW && r.clk.source() == C::ClockSource::Floor && r.hw().writes == 0);
-  }
-  // A good hardware clock is never moved by the mesh
-  {
-    Rig r; r.hw().hw = NOW; g_sys = MIN;
-    r.clk.noteHardwareClock(true);
+    Rig r; r.hw().hw = NOW + 3600; g_sys = MIN;
     r.clk.noteHardwareTime();
-    assert(!r.clk.adoptMeshPeerTime(NOW + 86400, 0x1u));
-    assert(!r.clk.adoptMeshPeerTime(NOW + 86400, 0x2u));
-    assert(r.clk.getCurrentTime() == NOW);
+    r.clk.seedSystemClock();
+    assert(r.clk.getCurrentTimeUnique() == NOW + 3600);
+    assert(!r.clk.setMeshConsensusTime(MIN));
+    assert(!r.clk.setMeshConsensusTime(FUTURE_2043));
+    assert(r.clk.setMeshConsensusTime(NOW));
+    assert(r.clk.timeIsCurrent() && r.clk.source() == C::ClockSource::MeshSync);
+    assert(r.clk.stepBacks() == 1 && r.clk.getCurrentTimeUnique() == NOW);
+    assert(r.hw().writes == 0 && r.hw().hw == NOW + 3600 && g_sys == (long)NOW);
+    g_sys += 15;
+    assert(r.clk.getCurrentTime() == NOW + 15);
+    r.clk.setCurrentTime(NOW + 60);
+    assert(r.clk.source() == C::ClockSource::ExternalSync && r.hw().writes == 1);
+    assert(!r.clk.setMeshConsensusTime(NOW + 7200));
+    assert(r.clk.getCurrentTime() == NOW + 60);
+  }
+
+  // Empty list uses the larger quorum, even when its evidence is signed.
+  {
+    MeshClockConsensus sync;
+    sync.begin(0, {});
+    for (uint64_t key = 1; key <= 8; ++key) sync.observe(true, false, key, 0, NOW, 0, MIN, MAX);
+    assert(sync.estimate(MAX).fresh == 8 && !sync.estimate(MAX).ready() && !sync.due());
+    sync.observe(true, false, 8, 3, NOW, 0, MIN, MAX);  // same signed advert, different path
+    assert(sync.estimate(MAX).fresh == 8);
+    sync.observe(false, false, 9, 0, NOW, 2, MIN, MAX);
+    assert(sync.estimate(MAX).ready() && sync.due());
+    sync.finish(true);
+    assert(!sync.collecting());
+    sync.tick(MeshClockConsensus::ResyncMs - MeshClockConsensus::SampleAgeMs);
+    assert(sync.collecting() && !sync.due() && sync.estimate(MAX).fresh == 0);
+  }
+
+  // An explicit list ignores unverified traffic and uses the smaller quorum.
+  {
+    MeshClockConsensus sync;
+    MeshClockConsensus::Settings settings;
+    settings.keys[0][0] = 1;
+    settings.keys[1][0] = 2;
+    settings.keys[2][0] = 3;
+    sync.begin(UINT32_MAX - 999, settings);
+    for (uint64_t source = 10; source < 20; ++source) sync.observe(false, false, source, 0, NOW, 0, MIN, MAX);
+    assert(sync.verifiedOnly() && sync.estimate(MAX).fresh == 0);
+    sync.observe(true, true, 1, 0, NOW, 2, MIN, MAX);
+    sync.observe(true, true, 2, 0, NOW, 2, MIN, MAX);
+    sync.observe(true, true, 3, 0, NOW + 86400, 2, MIN, MAX);
+    assert(!sync.estimate(MAX).ready());
+    sync.tick(1000);  // millisecond counter wraps
+    sync.observe(true, true, 3, 0, NOW + 86401, 2, MIN, MAX);
+    assert(!sync.estimate(MAX).ready());
+    sync.configure(settings);
+    sync.observe(true, true, 1, 0, NOW, 0, MIN, MAX);
+    sync.observe(true, true, 2, 0, NOW, 0, MIN, MAX);
+    sync.observe(true, true, 3, 0, NOW, 0, MIN, MAX);
+    assert(sync.estimate(MAX).ready());
+    sync.tick(2000);
+    assert(sync.estimate(MAX).epoch == NOW + 1);
+    sync.tick(2001 + MeshClockConsensus::SampleAgeMs);
+    assert(sync.estimate(MAX).fresh == 0);
+
+    settings.edge = 0;
+    sync.configure(settings);
+    sync.observe(true, true, 1, 4, NOW, 0, MIN, MAX);
+    sync.observe(true, true, 2, 4, NOW, 0, MIN, MAX);
+    sync.observe(true, true, 3, 5, NOW, 0, MIN, MAX);
+    assert(sync.estimate(MAX).fresh == 2 && !sync.estimate(MAX).ready());
+    sync.observe(true, true, 2, 6, NOW, 0, MIN, MAX);
+    assert(sync.estimate(MAX).ready());
   }
 
   // raiseFloorFromLocalRecord (#835/#840): our own records may lift the floor, but only

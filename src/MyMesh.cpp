@@ -28,6 +28,11 @@
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/CoreChatRatchet.h>
 #include "helpers/CompanionRetryPolicy.h"
+#include "helpers/esp32/PetHike.h"
+#if WADA_PET_HIKE
+#include "helpers/TrackerProtocol.h"
+#include <helpers/sensors/LocationProvider.h>
+#endif
 #include "helpers/esp32/WdtHeavyGuard.h"   // eviction blob deletes are SPIFFS-GC-prone (#222)
 #include <helpers/HttpOtaDisplayState.h>
 #include <helpers/RepeaterTcpOtaEmit.h>
@@ -301,6 +306,11 @@ static const char* kMeshcomodHelpMsg =
   "status              device status\n"
   "ver                 firmware version\n"
   "clock               RTC time (UTC)\n"
+  "get clock.sync      Mesh clock quorum and status\n"
+  "clock.sync.mesh now Try mesh clock sync now\n"
+#if WADA_PET_HIKE
+  "pet hike / pet phones  Pet Collar status\n"
+#endif
   "get                 show radio params\n"
   "advert              send a flood advert\n"
   "advert.zerohop      send a 0-hop advert\n"
@@ -572,7 +582,19 @@ bool MyMesh::isMeshcomodRecipient(const uint8_t* pub_key_prefix_6) const {
 static void (*s_terminal_sink)(const char*) = nullptr;
 void MyMesh::setTerminalSink(void (*cb)(const char*)) { s_terminal_sink = cb; }
 void MyMesh::runLocalCli(const char* cmd) {
-  if (cmd && *cmd) handleMeshcomodCommand(cmd, (int)strlen(cmd));
+  if (!cmd || !*cmd) return;
+#if WADA_PET_HIKE
+  // Keep the one-time enrollment PIN out of chat history and other clients.
+  if (s_terminal_sink && _serial) {
+    while (*cmd == ' ' || *cmd == '\t') ++cmd;
+    char reply[sizeof(reply_buf)];
+    if (pet_hike::runCli(cmd, reply, sizeof(reply), _serial->isBleEnabled())) {
+      s_terminal_sink(reply);
+      return;
+    }
+  }
+#endif
+  handleMeshcomodCommand(cmd, (int)strlen(cmd));
 }
 
 void MyMesh::pushMeshcomodReply(const char* text, bool immediate_current) {
@@ -686,6 +708,16 @@ bool MyMesh::handleMeshcomodCommand(const char* text, int text_len) {
     pushMeshcomodReply(kMeshcomodHelpMsg);
     return true;
   }
+
+#if defined(ESP32)
+  {
+    char reply[sizeof(reply_buf)];
+    if (_clock_sync.runCli(p, reply, sizeof(reply))) {
+      pushMeshcomodReply(reply);
+      return true;
+    }
+  }
+#endif
 
   // radio2 / tempradio / tx.* routing: the same commands the apps send with
   // CMD_RUN_CLI_COMMAND. They only claim their own keys, so plain "get" and
@@ -3100,25 +3132,7 @@ void MyMesh::onContactsFull() {
   }
 }
 
-#if defined(ESP32)
-static uint32_t peerClockQuorumIdFromPubKey(const uint8_t* pub_key) {
-  if (!pub_key) return 0;
-  uint32_t id = (uint32_t)pub_key[0] |
-                ((uint32_t)pub_key[1] << 8) |
-                ((uint32_t)pub_key[2] << 16) |
-                ((uint32_t)pub_key[3] << 24);
-  return id == 0 ? 1u : id;
-}
-
-#endif
-
 void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) {
-  // An unsynced clock (Seed, or a stale Floor) may follow a signed advert's timestamp, but
-  // only once a second, different key agrees (ClockFloorRTC::adoptMeshPeerTime, #835).
-#if defined(ESP32)
-  rtc_clock.adoptMeshPeerTime(contact.last_advert_timestamp,
-                              peerClockQuorumIdFromPubKey(contact.id.pub_key));
-#endif
   if (_serial->isConnected()) {
     if (is_new) {
       writeContactRespFrame(PUSH_CODE_NEW_ADVERT, contact, true);
@@ -3366,12 +3380,7 @@ ContactInfo*  MyMesh::processAck(const uint8_t *data) {
 
 void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packet *pkt,
                           uint32_t sender_timestamp, const uint8_t *extra, int extra_len, const char *text) {
-  // Clock bootstrap from a peer's send-time when we have no real clock of our own (Wi-Fi
-  // and GPS off, or not yet synced): a decrypted DM names its key, so it can count toward
-  // the two-key quorum in ClockFloorRTC::adoptMeshPeerTime (#835).
-#if defined(ESP32)
-  if (!_queue_local) rtc_clock.adoptMeshPeerTime(sender_timestamp, peerClockQuorumIdFromPubKey(from.id.pub_key));
-#else
+#if !defined(ESP32)
   if (sender_timestamp > 1700000000UL && sender_timestamp < 2000000000UL &&
       getRTCClock()->getCurrentTime() < 1700000000UL) {
     getRTCClock()->setCurrentTime(sender_timestamp);
@@ -3493,6 +3502,74 @@ bool MyMesh::allowPacketForward(const mesh::Packet* packet) {
   // what arrived on radio2, which then goes back out on radio2.
   return _prefs.client_repeat != 0 || mediamesh::relayingRadio2Packet();
 }
+
+#if defined(ESP32)
+bool MyMesh::clockSampleAllowed(const mesh::Packet* packet) {
+  if (!packet->isRouteFlood()) return false;
+  return _clock_sync.edge() || (!packet->isMarkedDoNotRetransmit()
+      && packet->getPathByteLen() + packet->getPathHashSize() <= MAX_PATH_SIZE
+      && allowPacketForward(packet));
+}
+
+uint64_t MyMesh::clockSamplePath(const mesh::Packet* packet) const {
+  const uint8_t len = packet->getPathByteLen();
+  if (len == 0 || _clock_sync.edge()) return 0;
+  uint8_t material[1 + MAX_PATH_SIZE];
+  material[0] = packet->getPathHashSize();
+  memcpy(material + 1, packet->path, len);
+  uint64_t path;
+  mesh::Utils::sha256(reinterpret_cast<uint8_t*>(&path), sizeof(path), material, len + 1);
+  return path;
+}
+
+uint32_t MyMesh::clockSampleTransit(const mesh::Packet* packet) const {
+  const int base = packet->getRawLength() - packet->getPathByteLen();
+  uint32_t transit = _radio->getEstAirtimeFor(base);
+  const uint32_t limit = MeshClockConsensus::AgreementSeconds * 1000;
+  for (int hop = 1; hop <= packet->getPathHashCount(); ++hop) {
+    const uint32_t airtime = _radio->getEstAirtimeFor(base + hop * packet->getPathHashSize());
+    transit += airtime + uint32_t(airtime * _prefs.airtime_factor * 2.5f);
+    if (transit >= limit) return MeshClockConsensus::AgreementSeconds;
+  }
+  return (transit + 500) / 1000;
+}
+
+void MyMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t timestamp,
+                          const uint8_t* app_data, size_t app_data_len) {
+  // This callback follows MeshCore signature verification. Preserve the core's
+  // contact replay check before BaseChatMesh can replace the saved timestamp.
+  if (_clock_sync.collecting() && clockSampleAllowed(packet)) {
+    const auto* contact = lookupContactByPubKey(id.pub_key, PUB_KEY_SIZE);
+    if (!contact || timestamp > contact->last_advert_timestamp) {
+      _clock_sync.observeAdvert(id.pub_key, clockSamplePath(packet), timestamp, clockSampleTransit(packet));
+    }
+  }
+  BaseChatMesh::onAdvertRecv(packet, id, timestamp, app_data, app_data_len);
+}
+
+void MyMesh::observePublicClock(const mesh::Packet* packet) {
+  if (!_clock_sync.publicAllowed() || !clockSampleAllowed(packet)
+      || packet->payload_len <= PATH_HASH_SIZE + CIPHER_MAC_SIZE) return;
+  // Stock Public PSK, padded to the width expected by MACThenDecrypt.
+  static const uint8_t secret[PUB_KEY_SIZE] = {
+    0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a,
+    0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72,
+  };
+  static const uint8_t hash = [] {
+    uint8_t value;
+    mesh::Utils::sha256(&value, sizeof(value), secret, CIPHER_KEY_SIZE);
+    return value;
+  }();
+  if (packet->payload[0] != hash) return;
+  uint8_t data[MAX_PACKET_PAYLOAD];
+  const int len = mesh::Utils::MACThenDecrypt(secret, data, packet->payload + PATH_HASH_SIZE,
+                                              packet->payload_len - PATH_HASH_SIZE);
+  if (len <= 5 || (data[4] >> 2) != TXT_TYPE_PLAIN) return;
+  uint32_t timestamp;
+  memcpy(&timestamp, data, sizeof(timestamp));
+  _clock_sync.observePublic(data + 5, len - 5, clockSamplePath(packet), timestamp, clockSampleTransit(packet));
+}
+#endif
 
 // Fingerprint + track an originated flood, but only for chat messages — DM text
 // and group/channel text (the things the UI shows "repeats heard" for);
@@ -3656,8 +3733,6 @@ int MyMesh::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel dest[],
 
 void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint32_t timestamp,
                                   const char *text) {
-  // No clock bootstrap from channel posts on ESP32 (#835): the sender is only a name in the
-  // text, so one node could pose as the two peers the quorum needs.
 #if !defined(ESP32)
   if (timestamp > 1700000000UL && timestamp < 2000000000UL &&
       getRTCClock()->getCurrentTime() < 1700000000UL) {
@@ -3920,10 +3995,8 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, 
         rx_pkt.header   = (uint8_t)((PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD);
         rx_pkt.path_len = (contact.out_path_len >= 0) ? (uint8_t)contact.out_path_len : 0;
         rx_pkt._snr     = (int8_t)(_radio->getLastSNR() * 4.0f);
-        _queue_local = true;   // our own time, not the repeater's: keep it out of the clock quorum
         queueMessage(contact, TXT_TYPE_PLAIN, &rx_pkt, getRTCClock()->getCurrentTimeUnique(),
                      nullptr, 0, pong_text);
-        _queue_local = false;
       }
       // STATUS or unknown — let the UI fall through its RepeaterStats /
       // JSON parser path.
@@ -4448,6 +4521,12 @@ void MyMesh::popChannelScope() {
 
 void MyMesh::begin(bool has_display) {
   BaseChatMesh::begin();
+#if WADA_PET_HIKE
+  pet_hike::load();
+#endif
+#if defined(ESP32)
+  _clock_sync.begin(rtc_clock);
+#endif
 
   if (!_store->loadMainIdentity(self_id)) {
     self_id = radio_new_identity(); // create new random identity
@@ -4777,6 +4856,12 @@ void MyMesh::handleCmdFrame(size_t len) {
     char* media_reply = reply_buf + taglen;
     const size_t media_cap = sizeof(reply_buf) - taglen;
     if (!mediamesh::runCli(cmd + taglen, media_reply, media_cap) &&
+#if defined(ESP32)
+        !_clock_sync.runCli(cmd + taglen, media_reply, media_cap) &&
+#endif
+#if WADA_PET_HIKE
+        !pet_hike::runCli(cmd + taglen, media_reply, media_cap, _serial->isBleEnabled()) &&
+#endif
         !handleTxRouteCli(cmd + taglen, media_reply, media_cap)) {
       reply_buf[0] = 0;
       if (!handleCommand(text, 0, reply_buf)) {
@@ -5086,7 +5171,13 @@ void MyMesh::handleCmdFrame(size_t len) {
     uint32_t secs;
     memcpy(&secs, &cmd_frame[1], 4);
     uint32_t curr = getRTCClock()->getCurrentTime();
+#if defined(ESP32)
+    const bool mesh_estimate = rtc_clock.source() == ClockFloorRTC::ClockSource::MeshSync;
+    if ((secs >= curr || mesh_estimate) && secs > ClockFloorRTC::MIN_VALID_EPOCH
+        && secs <= ClockFloorRTC::MAX_PLAUSIBLE_EPOCH) {
+#else
     if (secs >= curr) {
+#endif
       getRTCClock()->setCurrentTime(secs);
       writeOKFrame();
     } else {
@@ -6170,6 +6261,9 @@ mesh::DispatcherAction MyMesh::onRecvPacket(mesh::Packet* pkt) {
     mediamesh::endRx(prev);
     return ACTION_RELEASE;
   }
+#if defined(ESP32)
+  if (pkt->getPayloadType() == PAYLOAD_TYPE_GRP_TXT) observePublicClock(pkt);
+#endif
   // Client Repeat with radio2: a packet its sender put on both radios (a
   // photo request with mediamesh.share, anything with radio2.cross on) is
   // forwarded on each radio it arrives on. The core keeps one seen-table for
@@ -7266,12 +7360,62 @@ void MyMesh::checkSerialInterface() {
   }
 }
 
+#if WADA_PET_HIKE
+void MyMesh::servicePetHikeReport() {
+  static bool reported = false;
+  static uint32_t reported_at = 0;
+  if (!pet_hike::lost()) {
+    reported = false;
+    return;
+  }
+  const uint32_t now = millis();
+  if (reported && now - reported_at < 60000) return;
+  reported = true;
+  reported_at = now;
+
+  uint8_t key[PUB_KEY_SIZE];
+  if (!pet_hike::ownerKey(key) || !rtc_clock.timeIsCurrent()) return;
+  const auto* owner = lookupContactByPubKey(key, sizeof(key));
+  if (!owner || owner->type != ADV_TYPE_CHAT) return;
+
+  mesh::tracker::StatusRequest status;
+  status.flags = mesh::tracker::GpsAttemptFailed;
+  const uint32_t utc = rtc_clock.getCurrentTime();
+  auto* gps = sensors.getLocationProvider();
+  if (gps && gps->isValid()) {
+    const long fix = gps->getTimestamp();
+    const long lat = gps->getLatitude();
+    const long lon = gps->getLongitude();
+    if (fix > 0 && uint32_t(fix) >= utc - 30 && uint32_t(fix) <= utc + 30
+        && lat >= -90000000 && lat <= 90000000 && lon >= -180000000 && lon <= 180000000) {
+      status.flags = mesh::tracker::FreshGps;
+      status.latitude = lat * 10;
+      status.longitude = lon * 10;
+    }
+  }
+  status.battery_mv = board.getBattMilliVolts();
+  uint8_t payload[mesh::tracker::RequestLength];
+  const size_t len = mesh::tracker::makeStatusRequest(status, payload, sizeof(payload));
+  if (!len) return;
+
+  // Like the RAK collar, use a direct check for an owner without a saved path.
+  ContactInfo recipient = *owner;
+  if (recipient.out_path_len == OUT_PATH_UNKNOWN) recipient.out_path_len = 0;
+  uint32_t tag, estimated_timeout;
+  sendRequest(recipient, payload, len, tag, estimated_timeout);
+}
+#endif
+
 void MyMesh::loop() {
   BaseChatMesh::loop();
+#if WADA_PET_HIKE
+  servicePetHikeReport();
+#endif
   mediamesh::setClientRepeat(_prefs.client_repeat != 0);   // radio2 off while Client Repeat is on, back after
   mediamesh::loop();           // temporary radio profiles ending, schedules starting
   loraupdate::loop();          // a LoRa Update session's retries and paced replies
 #if defined(ESP32)
+  _clock_sync.loop();
   // A clock that ran ahead was corrected (ClockFloorRTC::setCurrentTime): the core's DM
   // ratchet would keep stamping from the old time until a reboot. See CoreClockRatchets.h.
   { static uint32_t s_txt_step_backs = 0;

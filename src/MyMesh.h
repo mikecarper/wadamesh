@@ -5,6 +5,10 @@
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/MeshTouchTxTrace.h>
 #include "helpers/UiRequestSlot.h"
+#include "helpers/esp32/PetHike.h"
+#if defined(ESP32)
+#include "helpers/esp32/MeshClockSync.h"
+#endif
 #include "AbstractUITask.h"
 #include "ui-touch/RepeaterAdminProto.h"   // isPingCmd / formatPongStatus (DM "ping" to a repeater)
 
@@ -150,6 +154,9 @@ public:
 
   void begin(bool has_display);
   void startInterface(BaseSerialInterface &serial);
+#if defined(ESP32)
+  MeshClockSync& meshClockSync() { return _clock_sync; }
+#endif
 
   // Keep WadaMesh's queued text packets intact around the pinned core's
   // sendMessage/sendCommandData implementations.  That core currently drops
@@ -279,6 +286,9 @@ public:
   }
 
   void loop();
+#if WADA_PET_HIKE
+  void servicePetHikeReport();
+#endif
   void handleCmdFrame(size_t len);
 
   // ---- Settings backup (MeshCore-app-compatible JSON) ----
@@ -344,6 +354,14 @@ protected:
   // The profile the packet being processed arrived on (radio2 channel lookups),
   // and each contact's TX choice around the core's ACKs and replies.
   mesh::DispatcherAction onRecvPacket(mesh::Packet* pkt) override;
+#if defined(ESP32)
+  void onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t timestamp,
+                    const uint8_t* app_data, size_t app_data_len) override;
+  bool clockSampleAllowed(const mesh::Packet* packet);
+  void observePublicClock(const mesh::Packet* packet);
+  uint64_t clockSamplePath(const mesh::Packet* packet) const;
+  uint32_t clockSampleTransit(const mesh::Packet* packet) const;
+#endif
   void onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_idx, const uint8_t* secret, uint8_t* data,
                       size_t len) override;
   bool onPeerPathRecv(mesh::Packet* packet, int sender_idx, const uint8_t* secret, uint8_t* path, uint8_t path_len,
@@ -1737,6 +1755,9 @@ private:
 
   DataStore* _store;
   NodePrefs _prefs;
+#if defined(ESP32)
+  MeshClockSync _clock_sync;
+#endif
   uint32_t pending_login;
   uint32_t pending_status;
   uint32_t pending_telemetry, pending_discovery;   // pending _TELEMETRY_REQ
@@ -1773,7 +1794,6 @@ private:
   uint8_t   _ui_deferred_key[PUB_KEY_SIZE] = {0};
   UiReqKind _ui_deferred_kind = UiReqKind::None;
   uint32_t  _ui_deferred_at = 0;
-  bool      _queue_local = false;   // queueMessage() for a PONG we made ourselves: not peer time
   bool      _ui_dm_ping_active = false;
   uint32_t  _ui_dm_ping_ack = 0;
   uint32_t  _ui_dm_ping_sent_ms = 0;

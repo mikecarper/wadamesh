@@ -2,8 +2,11 @@
 #include "helpers/esp32/WifiLean.h"   // Pager: smaller Wi-Fi driver buffers (a no-op elsewhere)
 #include "helpers/PsramStatic.h"   // buffers in PSRAM (internal RAM is for Wi-Fi, BLE, TLS, stacks)
 #include <Arduino.h>   // needed for PlatformIO
+#include <time.h>
 #include <Mesh.h>
 #include "MyMesh.h"
+#include "helpers/esp32/FindMyBeacon.h"
+#include "helpers/esp32/PetHike.h"
 #if defined(ESP32_PLATFORM)
   #include <new>               // placement-new for the PSRAM-resident the_mesh
   #include "esp_heap_caps.h"   // heap_caps_malloc(MALLOC_CAP_SPIRAM)
@@ -805,6 +808,10 @@ static void wioTrackerL2GpsProbe() {
 
 
 void setup() {
+#if WADA_FINDMY_BEACON
+  // A Find My timer wake must not bring up the UI or peripheral rails.
+  findmy::earlyWake((uint32_t)time(nullptr));
+#endif
 #if CAP_USB_FILES && !ARDUINO_USB_CDC_ON_BOOT
   // USB Files over a USB-serial bridge (the M9): the UART's receive buffer can't
   // grow once it runs, so it is sized for USB Files' frames here.
@@ -2349,6 +2356,9 @@ void loop() {
     serial_interface.tickWebSocketHandshake();
 #endif
   }
+#endif
+#if WADA_PET_HIKE
+  serial_interface.servicePetHike();
 #endif
 #if defined(HAS_TOUCH_UI)
   // The touch-UI "Spectrum" RF analyzer borrows the radio while open: it sweeps

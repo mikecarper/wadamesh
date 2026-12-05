@@ -71,6 +71,7 @@ drone detector (app drawer > Drones) is in [DRONES.md](DRONES.md).
 The Team app understands MeshCore TEAM users on the team channel: see [MESHCORE_TEAM.md](MESHCORE_TEAM.md).
 Sharing a whole team setup in one QR code or Sound link is in [TEAM_SETUP.md](TEAM_SETUP.md).
 Red light (night vision) is in [NIGHT_MODE.md](NIGHT_MODE.md).
+The optional Find My network beacon during software power-off is in [FIND_MY.md](FIND_MY.md).
 One-tap answers to alerts, reports, pins and watched reports are in [QUICK_REPLIES.md](QUICK_REPLIES.md).
 
 Emoji reactions, shared with MeshCore Open, are in [REACTIONS.md](REACTIONS.md).
@@ -80,6 +81,26 @@ Who heard your channel messages (repeaters and teammates) is in [MESSAGE_REACH.m
 Home widgets for the team (nearest teammate, latest alert, mesh health) are in [HOME_TEAM.md](HOME_TEAM.md).
 Word suggestions while typing are in [PREDICTIVE_TEXT.md](PREDICTIVE_TEXT.md).
 Following your recorded track back to where it began is in [BACKTRACK.md](BACKTRACK.md).
+
+## Mesh time sync
+
+**Settings → Clock & time → Mesh time** is enabled by default. WadaMesh listens for timestamps in normal LoRa traffic and can set its clock offline. **Check mesh time now** evaluates the samples already heard, and `get clock.sync` in the device terminal reports the quorum and fresh sample count. A check sends no packets.
+
+- With an empty trusted-key list, the default quorum is nine distinct sources from signed adverts and Public-channel messages. Public sender names are shared-channel labels that anyone on the channel can claim.
+- With keys on the list, the default quorum is three distinct listed keys that send signed adverts. Add each full 64-character public key with `set clock.sync.trusted add <public-key>` and remove it with `set clock.sync.trusted remove <public-key>`. Choose the quorum with `set clock.sync.verified.samples <count>` when you provision fewer than three trusted nodes.
+- Samples are eligible for two hours and must agree to within ten minutes of the median. The node retries after 30 minutes without consensus and checks again after seven days following a successful check. GPS, network, companion, and manual clock updates take precedence for the rest of that boot.
+
+`set clock.sync.samples <count>` sets the unverified quorum. `set clock.sync.drift <seconds>` sets the correction threshold for a clock that already has a current source. The default edge mode can hear multiple sources through the same relay. `set clock.sync.mesh.edge off` makes the node collect from distinct paths it forwards.
+
+## Pet Collar Hike Mode
+
+The T-Deck and T-LoRa Pager can monitor up to two enrolled phones over Bluetooth. Turn on Bluetooth, then use the device Terminal or a USB/Wi-Fi companion connection for setup.
+
+1. Run `pet phone 1 enroll`. In a BLE app such as nRF Connect, connect to **Pet Collar**. Use the displayed six-digit PIN if Bluetooth asks for it. Write the same six digits as text, with response, to characteristic `caa50002-a471-47ba-898a-f85af2612101` under service `caa50001-a471-47ba-898a-f85af2612101`. Check `pet phones` for the saved slot. Use slot `2` to enroll another phone.
+2. Run `pet hike on` and reconnect the enrolled phone or phones to **Pet Collar**. A live encrypted connection to either phone counts as nearby. After both disconnect, the default grace period is 180 seconds. `pet hike timeout <seconds>` accepts 1–3600 seconds. `pet hike` shows the current state.
+3. To send private lost check-ins, save the owner's KeymindCascade Companion as a contact and run `pet owner <full-public-key>`. Its saved contacts must include this collar and its lost responder must be enabled. While lost, WadaMesh tries a check-in once a minute and includes a GPS fix when one is current. Enable GPS on the collar if you want coordinates. The check uses the contact's saved path or direct radio range when the path is unknown.
+
+During enrollment and Hike Mode, Bluetooth serves Pet Collar. Use the on-device Terminal, USB, or Wi-Fi for WadaMesh commands during that time. `pet hike off` returns Bluetooth to the normal companion service. `pet phone 1 forget` clears that enrollment slot. `pet owner off` clears the check-in destination.
 
 ## Offline map tiles
 

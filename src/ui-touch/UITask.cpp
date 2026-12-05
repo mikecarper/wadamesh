@@ -13,6 +13,8 @@
 #include "../RegionDiscovery.h"
 
 #include "device_caps.h"   // CAP_* capability flags (replaces device-name #ifs)
+#include "../helpers/esp32/FindMyBeacon.h"
+#include "../helpers/esp32/FindMyNative.h"
 #if defined(HAS_BOARD_AUDIO_OUT)
 #include "BoardAudioOut.h"   // the CrowPanel P4 amp, the M9 / Heltec V4 buzzer as audio
 #endif
@@ -24372,6 +24374,24 @@ static void buildSoundPage() {
 }
 
 // ---- Settings > Clock & time -------------------------------------------------------
+#if defined(ESP32) && !defined(WADA_WEB)
+static void meshClockToggleCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+  lv_obj_t* sw = lv_event_get_target(e);
+  const bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+  if (the_mesh.meshClockSync().setEnabled(on)) return;
+  if (on) lv_obj_clear_state(sw, LV_STATE_CHECKED);
+  else lv_obj_add_state(sw, LV_STATE_CHECKED);
+  if (g_lv.task) g_lv.task->showAlert(TR("Could not save clock settings"), 1800);
+}
+
+static void meshClockNowCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  const char* message = the_mesh.meshClockSync().request();
+  if (g_lv.task) g_lv.task->showAlert(message, 1800);
+}
+#endif
+
 static void buildClockPage() {
   {
     lv_obj_t* c = setCard("Time zone");
@@ -24393,6 +24413,15 @@ static void buildClockPage() {
     clockSetFieldRefresh();
     setButton(c, nullptr, "Set clock", clockSetManualCb);
   }
+#if defined(ESP32) && !defined(WADA_WEB)
+  {
+    lv_obj_t* c = setCard("Mesh time");
+    setSwitchRow(c, "Sync clock from mesh", "Uses timestamps heard over LoRa.",
+                 the_mesh.meshClockSync().enabled(), meshClockToggleCb);
+    setActionRow(c, UI_ICON_REFRESH_CW, "Check mesh time now", nullptr, meshClockNowCb,
+                 nullptr, SET_NORMAL, false);
+  }
+#endif
 #if CAP_BOOT_TIME_SYNC
   {
     lv_obj_t* c = setCard("After a cold start");
@@ -26172,6 +26201,66 @@ static void bleKbdBuildPage(bool ble_active) {
 }
 #endif  // CAP_BLE_KEYBOARD
 
+#if WADA_FINDMY_BEACON
+static void findMySaveKeyCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  lv_obj_t* ta = (lv_obj_t*)lv_event_get_user_data(e);
+  if (!ta || !findmy::saveKey(lv_textarea_get_text(ta))) {
+    if (g_lv.task) g_lv.task->showAlert(TR("Invalid key or unable to save"), 2000);
+    return;
+  }
+  lv_obj_t* status = (lv_obj_t*)lv_obj_get_user_data(ta);
+  if (status) lv_label_set_text(status, TR("OpenHaystack"));
+  setTextareaSynced(ta, "");
+  if (g_lv.task) g_lv.task->showAlert(TR("Find My key saved"), 1400);
+}
+
+static void findMyImportNativeCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  lv_obj_t* status = (lv_obj_t*)lv_event_get_user_data(e);
+  if (!fmSdTryMount()) {
+    if (g_lv.task) g_lv.task->showAlert(TR("Insert the SD card with findmy.wdb"), 2400);
+    return;
+  }
+  File file = SD.open("/findmy.wdb", FILE_READ);
+  uint8_t data[findmy::kNativeFileSize];
+  const bool read_ok = file && file.size() == sizeof(data) && file.read(data, sizeof(data)) == sizeof(data);
+  if (file) file.close();
+  const bool ok = read_ok && findmy::saveNative(data, sizeof(data));
+  volatile uint8_t* wipe = data;
+  for (size_t i = 0; i < sizeof(data); ++i) wipe[i] = 0;
+  if (!ok) {
+    if (g_lv.task) g_lv.task->showAlert(TR("Unable to import findmy.wdb"), 2400);
+    return;
+  }
+  if (status) lv_label_set_text(status, TR("Find My app"));
+  if (g_lv.task) g_lv.task->showAlert(TR("Find My tracker imported"), 1800);
+}
+
+static void findMyForgetKeyCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  lv_obj_t* ta = (lv_obj_t*)lv_event_get_user_data(e);
+  if (!findmy::forgetKey()) {
+    if (g_lv.task) g_lv.task->showAlert(TR("Unable to remove key"), 1600);
+    return;
+  }
+  lv_obj_t* status = ta ? (lv_obj_t*)lv_obj_get_user_data(ta) : nullptr;
+  if (status) lv_label_set_text(status, TR("Not set"));
+  if (g_lv.task) g_lv.task->showAlert(TR("Find My key removed"), 1400);
+}
+#if defined(TLORA_PAGER)
+static void findMyMotionToggleCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+  lv_obj_t* sw = lv_event_get_target(e);
+  const bool enabled = lv_obj_has_state(sw, LV_STATE_CHECKED);
+  if (findmy::setMotionOnly(enabled)) return;
+  if (enabled) lv_obj_clear_state(sw, LV_STATE_CHECKED);
+  else lv_obj_add_state(sw, LV_STATE_CHECKED);
+  if (g_lv.task) g_lv.task->showAlert(TR("Could not save beacon settings"), 1800);
+}
+#endif
+#endif
+
 static void buildBluetoothSettings() {
 #if !CAP_BT_SETUP
   {   // the browser build: the page's bar picks the node and the link (CAP_BT_SETUP)
@@ -26211,6 +26300,25 @@ static void buildBluetoothSettings() {
     lv_obj_t* c = setCard("Phone app");
     s_ble_pin_ta = blePinRow(c);
     setNote(c, "Type a new 6-digit code \xC2\xB7 applies after a reboot");
+  }
+#endif
+#if WADA_FINDMY_BEACON
+  {
+    lv_obj_t* c = setCard("Find My beacon");
+    lv_obj_t* status = setInfoRow(c, "Tracker", findmy::nativeConfigured() ? TR("Find My app") :
+                                  findmy::configured() ? TR("OpenHaystack") : TR("Not set"));
+    setNote(c, "To use Apple's Find My app, register your tracker on a computer and put findmy.wdb on the SD card.");
+    setButton(c, nullptr, "Import Find My from SD", findMyImportNativeCb, status, SET_PRIMARY);
+    setNote(c, "OpenHaystack alternative: enter its public advertisement key below.");
+    lv_obj_t* ta = setField(c, "Advertisement key (Base64)", "Enter public key", 40);
+    lv_obj_set_user_data(ta, status);
+    setButton(c, LV_SYMBOL_SAVE, "Save key", findMySaveKeyCb, ta, SET_PRIMARY);
+    setButton(c, nullptr, "Remove key", findMyForgetKeyCb, ta, SET_DANGER);
+#if defined(TLORA_PAGER)
+    setSwitchRow(c, "Beacon only after motion", "Checks for movement once a minute during Power off + beacon.",
+                 findmy::motionOnly(), findMyMotionToggleCb);
+#endif
+    setNote(c, "OpenHaystack keys do not rotate. Choose Power off + beacon in the power menu to use the saved tracker.");
   }
 #endif
   refreshStatusLabels();
@@ -67527,9 +67635,55 @@ static void powerRebootCb(lv_event_t* e) {
 // (#310). Boards without the symbol get no Power-off row (see openPowerMenu).
 #if defined(PIN_USER_BTN) && !defined(HAS_WIO_TRACKER_L2) && !defined(HAS_TDISPLAY_P4) && !defined(HAS_SENSECAP_INDICATOR)
 static void powerOffNow();
+#if WADA_FINDMY_BEACON
+static bool s_power_off_beacon = false;
+static void powerBeaconNow() {
+  bool button_wake = true;
+#if CAP_TRACKBALL
+  button_wake = tdeckTrackballEnabled();
+#endif
+  const uint32_t system_now = (uint32_t)time(nullptr);
+  uint32_t now = rtc_clock.timeIsCurrent() ? system_now : 0;
+#if defined(TLORA_PAGER)
+  // Use the crystal clock before choosing a rolling key. The ESP32's internal
+  // clock can already have drifted since its last hourly correction.
+  if (now && findmy::nativeConfigured()) {
+    HwRtcStatus why;
+    if (!hw_rtc.readHardware(now, why)) now = 0;
+  }
+#endif
+  const findmy::ArmResult result = findmy::armSleep(button_wake, now, system_now);
+  if (result != findmy::ArmResult::Ready) {
+    const char* message = result == findmy::ArmResult::MotionUnavailable
+        ? TR("Motion sensor unavailable for beacon")
+        : result == findmy::ArmResult::ClockRequired
+        ? TR("Check and sync the clock for Find My")
+        : result == findmy::ArmResult::MissingKey
+            ? TR("Set up a tracker in Bluetooth settings first")
+            : TR("Unable to prepare Find My beacon");
+    if (g_lv.task) g_lv.task->showAlert(message, 2600);
+    return;
+  }
+  s_power_off_beacon = true;
+  powerOffNow();
+}
+static void powerBeaconCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  closePowerMenu();
+#if defined(TLORA_PAGER)
+  showConfirm(TR("Power off with beacon?\n\nPress BOOT to wake."), TR("Power off + beacon"), powerBeaconNow, true);
+#else
+  powerBeaconNow();
+#endif
+}
+#endif
 static void powerOffCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
   closePowerMenu();
+#if WADA_FINDMY_BEACON
+  s_power_off_beacon = false;
+  findmy::disarmSleep();
+#endif
 #if defined(TLORA_PAGER)
   // No touch: the wheel clicks its way here (hold S, click the power button, click),
   // so one stray click must not switch the Pager off. Ask first, Cancel focused.
@@ -67552,6 +67706,16 @@ static void powerOffNow() {
     touchPrefsFlush();                     // and all queued A/B preference snapshots
     // Name the control this board actually has. "Click trackball" was shown on
     // every board that reached here, trackball or not.
+#if WADA_FINDMY_BEACON
+    if (s_power_off_beacon) {
+#if CAP_TRACKBALL
+      g_lv.task->showAlert(tdeckTrackballEnabled() ? TR("Beacon on while off\xE2\x80\xA6 click trackball to wake")
+                                                   : TR("Beacon on while off\xE2\x80\xA6 press reset to wake"), 1500);
+#else
+      g_lv.task->showAlert(TR("Beacon on while off\xE2\x80\xA6 press BOOT to wake"), 1500);
+#endif
+    } else
+#endif
 #if CAP_TRACKBALL
     // Trackball switched off: its click is not armed as the wake (a damaged ball would
     // switch the device back on by itself). The reset button or the power switch wakes it.
@@ -67610,7 +67774,11 @@ static void powerOffNow() {
   // That is the vendor's power-off (about 26 µA, against about 530 µA asleep) and
   // it does not return. On USB, or if the charger does not take it, carry on into
   // the deep sleep below exactly as before.
+#if WADA_FINDMY_BEACON
+  if (!s_power_off_beacon) board.enterShipMode();
+#else
   board.enterShipMode();
+#endif
 #endif
 #if defined(HELTEC_LORA_V4_R8)
   // Park everything before sleeping — without this the SX1262 stayed in RX
@@ -67630,6 +67798,23 @@ static void powerOffNow() {
   gpio_hold_en((gpio_num_t)PIN_TFT_LEDA_CTL);
   gpio_deep_sleep_hold_en();                      // released in HeltecV4Board::begin on wake
 #endif
+#if WADA_FINDMY_BEACON
+  if (s_power_off_beacon) {
+    // Keep the display dark and the LoRa radio asleep through timer wakes.
+#if !defined(TLORA_PAGER)
+    if (g_lv.task) g_lv.task->setGpsPower(false);
+    radio_driver.powerOff();
+    display.turnOff();
+#endif
+    pinMode(PIN_TFT_LEDA_CTL, OUTPUT);
+    digitalWrite(PIN_TFT_LEDA_CTL, LOW);
+    pinMode(P_LORA_NSS, OUTPUT);
+    digitalWrite(P_LORA_NSS, HIGH);
+    gpio_hold_en((gpio_num_t)P_LORA_NSS);
+    gpio_hold_en((gpio_num_t)PIN_TFT_LEDA_CTL);
+    gpio_deep_sleep_hold_en();
+  }
+#endif
 #if defined(PIN_USER_BTN)
   const gpio_num_t wake = (gpio_num_t)PIN_USER_BTN;   // GPIO0, trackball click, active-low
   // CRITICAL: the trackball button is held HIGH by a pull-up while idle and
@@ -67647,6 +67832,16 @@ static void powerOffNow() {
   if (tdeckTrackballEnabled())
 #endif
   esp_sleep_enable_ext0_wakeup(wake, 0);   // wake when the button is pressed (LOW)
+#endif
+#if WADA_FINDMY_BEACON
+  if (s_power_off_beacon && !findmy::enableFirstWake()) {
+    // Do not claim to be beaconing if the timer could not be armed.
+    findmy::disarmSleep();
+    gpio_deep_sleep_hold_dis();
+    gpio_hold_dis((gpio_num_t)P_LORA_NSS);
+    gpio_hold_dis((gpio_num_t)PIN_TFT_LEDA_CTL);
+    ESP.restart();
+  }
 #endif
   esp_deep_sleep_start();   // never returns; a press wakes via full reboot
 #endif
@@ -67722,6 +67917,11 @@ static void openPowerMenu() {
 #else
   const int p_bh = 52, p_y0 = 46, p_step = 60, card_h = p_y0 + 4 * p_step + 8;   // bigger on the 800×480 panel
 #endif
+#elif WADA_FINDMY_BEACON
+  // Five choices, including the beacon, must fit the Pager and T-Deck screens.
+  const int normal_width = (sw - 40 > 240) ? 240 : (sw - 40);
+  const int card_h = LV_MIN(200, sh - STATUSBAR_H - 4);
+  const int p_y0 = 25, p_step = (card_h - p_y0 - 10) / 5, p_bh = p_step - 3;
 #elif defined(HAS_RAK_TAP_V2)
   // ROM force-download leaves a COM that esptool cannot open on HW CDC — hide the entry.
   const int normal_width = (sw - 40 > 240) ? 240 : (sw - 40);
@@ -67810,11 +68010,23 @@ static void openPowerMenu() {
   const int p_y = p_y0;
 #else
   mk(TR(LV_SYMBOL_POWER "  Power off"),        powerOffCb,      0xC44B55, p_y0);
+#if WADA_FINDMY_BEACON
+  mk(TR("Power off + beacon"),                 powerBeaconCb,   0,        p_y0 + p_step, true);
+  const int p_y = p_y0 + 2 * p_step;
+#else
   const int p_y = p_y0 + p_step;
+#endif
 #endif
   mk(TR(LV_SYMBOL_REFRESH "  Reboot"),         powerRebootCb,   0,        p_y);
 #if !defined(HAS_RAK_TAP_V2) && CAP_USB_FLASH
+#if WADA_FINDMY_BEACON
+  lv_obj_t* download = mk(TR(LV_SYMBOL_DOWNLOAD "  Download mode (wait for USB flash)"),
+                          powerDownloadCb, 0, p_y + p_step, true);
+  // Keep this long label on one line in the shorter five-row menu.
+  lv_label_set_long_mode(lv_obj_get_child(download, 0), LV_LABEL_LONG_DOT);
+#else
   mk(TR(LV_SYMBOL_DOWNLOAD "  Download mode (wait for USB flash)"), powerDownloadCb, 0,        p_y + p_step, true);
+#endif
   mk(TR("Cancel"), powerCancelCb, 0, p_y + 2 * p_step);
 #else
   mk(TR("Cancel"), powerCancelCb, 0, p_y + p_step);

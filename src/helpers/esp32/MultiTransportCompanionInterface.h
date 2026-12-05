@@ -75,6 +75,7 @@ public:
   bool hasBleCapability() const override { return true; }
 #endif
   bool getBlePeerAddress(char* buf, size_t len) const override;
+  void servicePetHike();
 #endif
 
   void enableTcp() override;
@@ -133,6 +134,11 @@ private:
 public:
 
 private:
+#ifdef BLE_PIN_CODE
+  void beginBlePeripheral(const char* prefix, char* name, uint32_t pin_code);
+  void setBlePeripheralRunning(bool running);
+  bool bleSerialActive() const;
+#endif
   int _clientIdSlot() const;
   static const size_t _max_client_id_len = 32;
 

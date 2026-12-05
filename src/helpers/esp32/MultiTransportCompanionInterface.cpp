@@ -1,4 +1,5 @@
 #include "MultiTransportCompanionInterface.h"
+#include "PetHike.h"
 #include <helpers/RepeaterTcpOtaEmit.h>
 #include "WifiRuntimeStore.h"   // persist BLE on/off (ble_en) across reboots
 #include "WebMirror.h"          // web UI mirror bridge (served over the WS server)
@@ -225,7 +226,7 @@ void MultiTransportCompanionInterface::prepareBle(const char* prefix, char* name
 
 void MultiTransportCompanionInterface::beginBle(const char* prefix, char* name, uint32_t pin_code) {
   prepareBle(prefix, name, pin_code);
-  _ble.begin(prefix, name, pin_code);
+  beginBlePeripheral(prefix, name, pin_code);
   // ATT notification payload is ATT_MTU-3, so SerialBLEInterface::begin()'s
   // setMTU(MAX_FRAME_SIZE) leaves a full-length frame 3 bytes too big and NimBLE
   // silently drops the overflow (ble_att_truncate_to_mtu()). MyMesh::queueMessage()
@@ -239,7 +240,56 @@ void MultiTransportCompanionInterface::beginBle(const char* prefix, char* name, 
   _ble_enabled = true;
   _ota_ble_released = false;
   _ota_ble_was_enabled = false;
-  if (!_ble_phone_paused) _ble.enable();
+  setBlePeripheralRunning(true);
+}
+
+void MultiTransportCompanionInterface::beginBlePeripheral(const char* prefix, char* name, uint32_t pin_code) {
+#if WADA_PET_HIKE
+  if (pet_hike::wantsBle()) {
+    pet_hike::beginBle();
+    return;
+  }
+#endif
+  _ble.begin(prefix, name, pin_code);
+}
+
+void MultiTransportCompanionInterface::setBlePeripheralRunning(bool running) {
+#if WADA_PET_HIKE
+  if (pet_hike::ownsBle()) {
+#if CAP_BLE_KEYBOARD
+    if (running) BleKbd::suspend(true);
+#endif
+    pet_hike::setBleRunning(running);
+    return;
+  }
+#endif
+  if (!running) _ble.disable();
+  else if (!_ble_phone_paused) _ble.enable();
+}
+
+bool MultiTransportCompanionInterface::bleSerialActive() const {
+#if WADA_PET_HIKE
+  if (pet_hike::ownsBle()) return false;
+#endif
+  return _ble_begun && _ble_enabled;
+}
+
+void MultiTransportCompanionInterface::servicePetHike() {
+#if WADA_PET_HIKE
+  // Let a local BLE command's reply leave the companion transport before
+  // switching that single-client service to the multi-phone peripheral.
+  static uint32_t change_since = 0;
+  if (_ble_begun && _ble_enabled && pet_hike::ownsBle() != pet_hike::wantsBle()) {
+    const uint32_t now = millis();
+    if (!change_since) change_since = now ? now : 1;
+    else if (uint32_t(now - change_since) >= 800) {
+      releaseBleForUpdate();
+      enableBle();
+      change_since = 0;
+    }
+  } else change_since = 0;
+  pet_hike::loop();
+#endif
 }
 
 #if (defined(HAS_TDISPLAY_P4) && defined(TDP4_C6_HOSTED) && TDP4_C6_HOSTED) || defined(HAS_CROWPANEL_P4_101)
@@ -270,6 +320,9 @@ static void pagerBleCheckLastStart() {
 uint8_t bleLastFailReason() { return s_ble_fail; }
 
 void MultiTransportCompanionInterface::enableBle() {
+#if WADA_PET_HIKE
+  if (_ble_begun && pet_hike::ownsBle() != pet_hike::wantsBle()) releaseBleForUpdate();
+#endif
   if (!_ble_begun) {
     s_ble_fail = BLE_FAIL_NONE;
     // Deferred at boot (heap guard) or toggled on from off: bring the stack up
@@ -330,7 +383,7 @@ void MultiTransportCompanionInterface::enableBle() {
     bootmem::mark("before BLE start");
     s_pager_ble_arm = kPagerBleArmed;   // a reset before the line below = this start aborted
 #endif
-    _ble.begin(_ble_prefix, name, _ble_pin_code);
+    beginBlePeripheral(_ble_prefix, name, _ble_pin_code);
     NimBLEDevice::setMTU(MAX_FRAME_SIZE + 3);   // see beginBle(): ATT payload is MTU-3
     _ble_begun = true;
 #if defined(TLORA_PAGER)
@@ -340,9 +393,14 @@ void MultiTransportCompanionInterface::enableBle() {
   }
   _ble_enabled = true;
   wifiConfigSetBleEnabled(true);    // persist so it survives reboot
-  if (!_ble_phone_paused) _ble.enable();
+  setBlePeripheralRunning(true);
 #if CAP_BLE_KEYBOARD
-  BleKbd::suspend(false);           // back from a Pager Wi-Fi handoff, if it was one
+  // The collar owns the peripheral pairing PIN during enrollment.
+#if WADA_PET_HIKE
+  BleKbd::suspend(pet_hike::ownsBle());
+#else
+  BleKbd::suspend(false);
+#endif
 #endif
 #if defined(TLORA_PAGER)
   // A successful live enable means NimBLE is now resident. Do not let the
@@ -366,6 +424,9 @@ void MultiTransportCompanionInterface::enableBle() {
 // static defaultCallbacks sentinel, which the destructor above explicitly skips.
 // (NimBLECharacteristic never deletes its callbacks, so only the server matters.)
 static void bleDetachServerCallbacks() {
+#if WADA_PET_HIKE
+  if (pet_hike::ownsBle()) pet_hike::stackGoingDown();
+#endif
   if (NimBLEServer* server = NimBLEDevice::getServer()) server->setCallbacks(nullptr);
 }
 #endif
@@ -373,7 +434,7 @@ static void bleDetachServerCallbacks() {
 void MultiTransportCompanionInterface::setBlePhoneLinkPaused(bool paused) {
   if (paused == _ble_phone_paused) return;
   _ble_phone_paused = paused;
-  if (!_ble_begun || !_ble_enabled) return;   // nothing advertising; enable paths check the flag
+  if (!bleSerialActive()) return;
   if (paused) _ble.disable();   // stop advertising and drop the phone
   else        _ble.enable();
 }
@@ -381,7 +442,7 @@ void MultiTransportCompanionInterface::setBlePhoneLinkPaused(bool paused) {
 bool MultiTransportCompanionInterface::releaseBleForUpdate() {
   if (!_ble_begun) return false;
   _ble_enabled = false;   // in RAM only: nothing brings it back up before the restart
-  _ble.disable();         // stop advertising and drop the phone
+  setBlePeripheralRunning(false);
   bleDetachServerCallbacks();
 #if CAP_BLE_KEYBOARD
   BleKbd::stackGoingDown();
@@ -400,7 +461,7 @@ void MultiTransportCompanionInterface::disableBle() {
   // deinit(true) below deletes NimBLE's server, but SerialBLEInterface keeps
   // its cached server pointer. Never call disable() again after that teardown;
   // a later begin() replaces the cached pointers with a fresh GATT server.
-  if (_ble_begun) _ble.disable();    // stop advertising + drop any connection
+  if (_ble_begun) setBlePeripheralRunning(false);
   // Pager only: release NimBLE whenever the user turns Bluetooth off. This
   // returns its internal heap; a later enable recreates the GATT server after
   // Wi-Fi is already stable. Pager reconnects remain main-loop-owned so their
@@ -432,7 +493,7 @@ bool MultiTransportCompanionInterface::suspendBleForWifiReconnect() {
   // and disconnecting the peer removes BLE traffic from the association window
   // without invalidating that long-term security state.
   if (_ble_begun) {
-    if (_ble_enabled) _ble.disable();
+    if (_ble_enabled) setBlePeripheralRunning(false);
 #if CAP_BLE_KEYBOARD
     BleKbd::suspend(true);   // a keyboard link is on air too; enableBle() lets it back
 #endif
@@ -465,7 +526,7 @@ bool MultiTransportCompanionInterface::suspendBleForWifiReconnect() {
 #endif
 
 bool MultiTransportCompanionInterface::getBlePeerAddress(char* buf, size_t len) const {
-  if (!_ble_begun || !_ble_enabled) {
+  if (!bleSerialActive()) {
     if (buf && len > 0) buf[0] = '\0';
     return false;
   }
@@ -479,7 +540,7 @@ void MultiTransportCompanionInterface::enable() {
   _last_reply_target = REPLY_TARGET_USB;
 #ifdef BLE_PIN_CODE
   if (_ble_begun && _ble_enabled)
-    _ble.enable();
+    setBlePeripheralRunning(true);
 #endif
 }
 
@@ -489,7 +550,7 @@ void MultiTransportCompanionInterface::disable() {
 #ifdef BLE_PIN_CODE
   // A prior disableBle() may have fully deinitialised NimBLE and left the
   // wrapped SerialBLEInterface's cached server pointer dangling.
-  if (_ble_begun) _ble.disable();
+  if (_ble_begun) setBlePeripheralRunning(false);
 #endif
 }
 
@@ -538,7 +599,7 @@ void MultiTransportCompanionInterface::prepareForHttpOta() {
 #ifdef BLE_PIN_CODE
   if (_ble_begun) {
     _ota_ble_was_enabled = _ble_enabled;
-    if (_ble_enabled) _ble.disable();
+    if (_ble_enabled) setBlePeripheralRunning(false);
     bleDetachServerCallbacks();
 #if CAP_BLE_KEYBOARD
     BleKbd::stackGoingDown();
@@ -574,10 +635,10 @@ void MultiTransportCompanionInterface::restoreAfterHttpOta() {
     char ble_name[sizeof(_ble_name)];
     strncpy(ble_name, _ble_name, sizeof(ble_name) - 1);
     ble_name[sizeof(ble_name) - 1] = '\0';
-    _ble.begin(_ble_prefix, ble_name, _ble_pin_code);
+    beginBlePeripheral(_ble_prefix, ble_name, _ble_pin_code);
     _ble_begun = true;
     _ble_enabled = _ota_ble_was_enabled;
-    if (_ble_enabled && !_ble_phone_paused) _ble.enable();
+    if (_ble_enabled) setBlePeripheralRunning(true);
     _ota_ble_released = false;
     _ota_ble_was_enabled = false;
     meshcoreRepeaterTcpOtaEmitLine("OTA: restored BLE stack");
@@ -608,7 +669,7 @@ void MultiTransportCompanionInterface::restoreAfterHttpOta() {
 bool MultiTransportCompanionInterface::isConnected() const {
   if (!g_usb_files_owns_serial && _usb.isConnected()) return true;
 #ifdef BLE_PIN_CODE
-  if (_ble_begun && _ble_enabled && _ble.isConnected()) return true;
+  if (bleSerialActive() && _ble.isConnected()) return true;
 #endif
   if (_tcp_started && _tcp.connectedCount() > 0) return true;
   if (_ws_started && _ws.connectedCount() > 0) return true;
@@ -618,7 +679,7 @@ bool MultiTransportCompanionInterface::isConnected() const {
 bool MultiTransportCompanionInterface::isWriteBusy() const {
   if (!g_usb_files_owns_serial && _usb.isWriteBusy()) return true;
 #ifdef BLE_PIN_CODE
-  if (_ble_begun && _ble_enabled && _ble.isWriteBusy()) return true;
+  if (bleSerialActive() && _ble.isWriteBusy()) return true;
 #endif
   return false;
 }
@@ -628,7 +689,7 @@ size_t MultiTransportCompanionInterface::checkRecvFrame(uint8_t dest[]) {
 
 #ifdef BLE_PIN_CODE
   // Drain BLE send queue every loop so PC (or any BLE client) gets pushes even when USB/TCP are polled first.
-  if (_ble_begun && _ble_enabled)
+  if (bleSerialActive())
     _ble.drainSendQueue();
 #endif
 
@@ -661,7 +722,7 @@ size_t MultiTransportCompanionInterface::checkRecvFrame(uint8_t dest[]) {
   }
 
 #ifdef BLE_PIN_CODE
-  if (_ble_begun && _ble_enabled) {
+  if (bleSerialActive()) {
     len = _ble.checkRecvFrame(dest);
     if (len > 0) {
       _last_reply_target = REPLY_TARGET_BLE;
@@ -679,7 +740,7 @@ size_t MultiTransportCompanionInterface::writeFrame(const uint8_t src[], size_t 
   if (_last_reply_target == REPLY_TARGET_USB)
     return g_usb_files_owns_serial ? 0 : _usb.writeFrame(src, len);
 #ifdef BLE_PIN_CODE
-  if (_last_reply_target == REPLY_TARGET_BLE && _ble_begun && _ble_enabled)
+  if (_last_reply_target == REPLY_TARGET_BLE && bleSerialActive())
     return _ble.writeFrame(src, len);
 #endif
   if (_last_reply_target >= REPLY_TARGET_WS_0 && _last_reply_target < REPLY_TARGET_WS_0 + WS_COMPANION_MAX_CLIENTS && _ws_started)
@@ -714,7 +775,7 @@ size_t MultiTransportCompanionInterface::writeFrameToAll(const uint8_t src[], si
   const bool ble_pass = rxlog && (s_ble_rxlog_once || s_ble_rxlog_all);
   if (rxlog) s_ble_rxlog_once = false;                // consume the one-shot either way
   const bool skip_ble = rxlog && !ble_pass;
-  if (!skip_ble && _ble_begun && _ble_enabled && _ble.isConnected() && _ble.writeFrame(src, len) != len)
+  if (!skip_ble && bleSerialActive() && _ble.isConnected() && _ble.writeFrame(src, len) != len)
     all_ok = false;
 #endif
   if (_tcp_started && _tcp.connectedCount() > 0 && _tcp.writeToAllClients(src, len) != len)
